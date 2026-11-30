@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.42
- * @date 2026-11-26
+ * @version 1.43
+ * @date 2026-11-30
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -3167,6 +3167,27 @@ public:
     inline size_t get_read_size() const
     {
         return read_size;
+    }
+
+    /**
+     * @brief Get the output directory
+     * 
+     * @return a constant reference to the output directory path 
+     */
+    inline const std::filesystem::path& get_output_directory() const
+    {
+        return output_directory;
+    }
+
+    /**
+     * @brief Get the insert size distribution
+     * 
+     * @return a constant reference to the insert size distribution
+     */
+    inline const CLONES::truncated_normal_distribution<double>&
+    get_insert_size_distribution() const
+    {
+        return insert_size_dist;
     }
 
     /**
