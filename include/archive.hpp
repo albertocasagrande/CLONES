@@ -2,8 +2,8 @@
  * @file archive.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines some archive classes and their methods
- * @version 1.14
- * @date 2026-08-17
+ * @version 1.15
+ * @date 2026-11-30
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -1770,8 +1770,6 @@ template<typename T>
 void Out::save(const T& object, CLONES::UI::ProgressBar& progress_bar,
                const std::string& description)
 {
-    UI::ProgressBar::hide_console_cursor();
-
     if (description=="") {
         progress_bar.set_message("Saving...");
     } else {
@@ -1793,8 +1791,6 @@ void Out::save(const T& object, CLONES::UI::ProgressBar& progress_bar,
     }
 
     reset();
-
-    UI::ProgressBar::show_console_cursor();
 }
 
 template<typename T>
@@ -1844,8 +1840,6 @@ template<typename T>
 void In::load(T& object, CLONES::UI::ProgressBar& progress_bar,
               const std::string& description)
 {
-    UI::ProgressBar::hide_console_cursor();
-
     if (description=="") {
         progress_bar.set_message("Loading...");
     } else {
@@ -1867,8 +1861,6 @@ void In::load(T& object, CLONES::UI::ProgressBar& progress_bar,
     }
 
     reset();
-
-    UI::ProgressBar::show_console_cursor();
 }
 
 template<typename T>
