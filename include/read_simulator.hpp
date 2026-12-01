@@ -2,7 +2,7 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.44
+ * @version 1.45
  * @date 2026-12-01
  *
  * @copyright Copyright (c) 2023-2026
@@ -1439,9 +1439,9 @@ private:
             const GenomicPosition genomic_position{chr_data.chr_id, read_first_position};
 
             read[i] = GenomeFragment{chr_data.nucleotides, germline_mutations,
-                                      somatic_mutations, genomic_position, read_size};
+                                     somatic_mutations, genomic_position, read_size};
 
-            qual[i] = sequencer.simulate_seq(read[i], genomic_position, i==1);
+            qual[i] = sequencer.simulate_seq(read[i], i==1);
             hamming_dist[i] = read[i].Hamming_distance();
 
             if (hamming_dist[i] < hamming_distance_threshold) {

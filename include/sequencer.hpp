@@ -2,8 +2,8 @@
  * @file sequencer.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines sequencer models
- * @version 1.13
- * @date 2026-07-07
+ * @version 1.14
+ * @date 2026-12-01
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -106,13 +106,10 @@ public:
      * quality scores.
      *
      * @param[in,out] read is the read whose sequencing must be simulated
-     * @param[in] position is the position of the first read base in the reference
-     *      genome
      * @param[in] reverse is a Boolean flag for simulating reverse read
      * @return the quality scores of the read in Sanger FASTQ format
      */
     virtual std::string simulate_seq(Mutations::GenomeFragment& read,
-                                     const Mutations::GenomicPosition& position,
                                      const bool& reverse=false) = 0;
 
     /**
@@ -486,16 +483,12 @@ public:
      * quality scores.
      *
      * @param[in,out] read is the read whose sequencing must be simulated
-     * @param[in] position is the position of the first read base in the reference
-     *      genome
      * @param[in] reverse is a Boolean flag for simulating reverse read
      * @return the quality scores of the read in Sanger FASTQ format
      */
     std::string simulate_seq(Mutations::GenomeFragment& read,
-                             const Mutations::GenomicPosition& position,
                              const bool& reverse=false) override
     {
-        (void)position;
         (void)reverse;
 
         std::string qual(read.size(), QUALITY_CODEC::max_quality_code());
@@ -654,14 +647,11 @@ public:
      * quality scores.
      *
      * @param[in,out] read is the read whose sequencing must be simulated
-     * @param[in] position is the position of the first read base in the reference
-     *      genome
      * @param[in] reverse is a Boolean flag to simulate the reversed/reference
      *      read
      * @return the quality scores of the read in Sanger FASTQ format
      */
     std::string simulate_seq(Mutations::GenomeFragment& read,
-                             const Mutations::GenomicPosition& position,
                              const bool& reverse=false) override
     {
         std::string qual(read.size(), QUALITY_CODEC::max_quality_code());
@@ -673,7 +663,7 @@ public:
                 ++base_pos,++qual_it,++read_it) {
             char base = *read_it;
             *qual_it = simulate_seq(base, read_seq.size(), base_pos,
-                                    position, reverse);
+                                    read.get_genomic_position(), reverse);
 
             read.alter_base(base_pos, base);
         }
