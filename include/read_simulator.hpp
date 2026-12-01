@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.43
- * @date 2026-11-30
+ * @version 1.44
+ * @date 2026-12-01
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -77,6 +77,31 @@ namespace Mutations
 
 namespace SequencingSimulations
 {
+
+/**
+ * @brief An exception to signal not enough DNA
+ * 
+ * This class represents an exception that is thrown when
+ * there is not enough DNA to satisfy a sequencing request.
+ */
+class NotEnoughDNA : public std::runtime_error
+{
+public:
+
+    /**
+     * @brief A constructor
+     * 
+     * @param msg is the exception message
+     */
+    explicit NotEnoughDNA(const std::string msg);
+
+    /**
+     * @brief A constructor
+     * 
+     * @param msg is the exception message
+     */
+    explicit NotEnoughDNA(const char* msg);
+};
 
 using BaseCoverage = uint16_t;
 
@@ -2203,17 +2228,14 @@ private:
     /**
      * @brief Compute the number of templates to be produced by sequencing
      *
-     * @param target_regions are the target regions
-     * @param coverage is the aimed coverage of the target regions
-     * @return The number of templates to be produced to achieve the aimed
-     *    coverage when sequencing the target regions
+     * @param total_target_size is the total DNA target size
+     * @return The number of templates to be produced to cover the total target size
      */
-    size_t get_num_of_templates(const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
-                                const double& coverage) const
+    size_t get_num_of_templates(const size_t total_target_size) const
     {
         // compute missing templates
         const size_t total_read_size = (read_type==ReadType::PAIRED_READ?2:1)*read_size;
-        return static_cast<size_t>((get_total_target_size(target_regions)*coverage)/total_read_size);
+        return static_cast<size_t>(total_target_size/total_read_size);
     }
 
     /**
@@ -2264,6 +2286,9 @@ private:
                                            leaf_mutations, target_regions, chromosome_ids);
         }
 
+        const auto total_target_size = get_total_target_size(target_regions);
+        const auto aimed_DNA_quantity = total_target_size*coverage;
+
         const auto& wild_type_genomes = seq_targets.wild_type_genomes();
         for (const auto& [sample_id, sample_target]: seq_targets.sample_targets()) {
             size_t& non_relevant_in_sample = non_relevant[sample_id];
@@ -2273,10 +2298,24 @@ private:
                                                wild_type_genomes.at(cell_id),
                                                target_regions, chromosome_ids);
             }
+
+            if (sample_id != NORMAL_SAMPLE_ID
+                    && sample_data.non_covered_allelic_size < aimed_DNA_quantity) {
+
+                const double max_coverage = static_cast<double>(sample_data.non_covered_allelic_size)
+                                                / total_target_size;
+                
+                std::ostringstream oss;
+                oss << "The maximum coverage for sample \""
+                    << sample_target.sample_name
+                    << "\" without PCR amplification is " << max_coverage << ".";
+
+                throw CLONES::Error<NotEnoughDNA>(oss.str());
+            }
         }
 
         // compute missing templates
-        const size_t num_of_templates =  get_num_of_templates(target_regions, coverage);
+        const size_t num_of_templates =  get_num_of_templates(static_cast<size_t>(aimed_DNA_quantity));
         for (auto& [sample_id, sample_data] : simulation_data) {
 
             const size_t& non_relevant_in_sample = non_relevant[sample_id];
@@ -2284,11 +2323,22 @@ private:
             // compute the probability for a template to cover a nucleotide in an allele of
             // a relevant chromosome
             const size_t total_allelic_size = sample_data.non_covered_allelic_size + non_relevant_in_sample;
-            const double hit_probability = 1-static_cast<double>(non_relevant_in_sample)/total_allelic_size;
+            const double hit_probability = static_cast<double>(sample_data.non_covered_allelic_size)
+                                                / total_allelic_size;
 
             // get the number of templates that cover a relevant chromosome
             std::binomial_distribution<size_t> b_dist(num_of_templates, hit_probability);
-            sample_data.missing_templates = b_dist(random_generator);
+
+            if (sample_id == NORMAL_SAMPLE_ID) {
+                sample_data.missing_templates = b_dist(random_generator);
+            } else {
+                // sample the number of templates for the sample until it is not greater than
+                // the number of total templates in the sample
+                const auto num_of_templates_in_sample =  get_num_of_templates(sample_data.non_covered_allelic_size);
+                do {
+                    sample_data.missing_templates = b_dist(random_generator);
+                } while (sample_data.missing_templates > num_of_templates_in_sample);
+            }
         }
 
         return simulation_data;

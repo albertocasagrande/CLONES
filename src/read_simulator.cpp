@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements classes to simulate sequencing
- * @version 1.15
- * @date 2026-11-18
+ * @version 1.16
+ * @date 2026-12-01
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -47,6 +47,12 @@ namespace Mutations
 
 namespace SequencingSimulations
 {
+
+NotEnoughDNA::NotEnoughDNA(const std::string msg) : std::runtime_error{msg}
+{}
+
+NotEnoughDNA::NotEnoughDNA(const char* msg) : std::runtime_error{msg}
+{}
 
 SequencingTargets::SampleTarget::SampleTarget():
     sample_name{}, sample_id{NORMAL_SAMPLE_ID},
