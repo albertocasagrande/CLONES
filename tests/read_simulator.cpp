@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.2
- * @date 2026-11-24
+ * @version 1.3
+ * @date 2026-12-01
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -134,6 +134,9 @@ BOOST_AUTO_TEST_CASE(genome_fragment_at_chromosome_end)
  * deletion of the positions 150-249 of chromosome 2 on allele 0. Hence,
  * every sampled cell has two alleles per chromosome and allele 0 of
  * chromosome 2 consists of two fragments, i.e., [1,149] and [250,400].
+ * The sample contains enough cells to support, without PCR amplification,
+ * a coverage of about 265 over the whole genome and of about 238 over the
+ * region [50,350] of chromosome 2.
  */
 struct ReadSimulatorFixture
 {
@@ -201,10 +204,10 @@ struct ReadSimulatorFixture
         simulation.place_cell(species, {50, 50});
         simulation.death_activation_level = 100;
 
-        TimeTest done(20);
+        TimeTest done(40);
         simulation.run(done);
 
-        simulation.sample_tissue(SampleSpecification("S", RectangleSet({45, 45}, {55, 55})));
+        simulation.sample_tissue(SampleSpecification("S", RectangleSet({40, 40}, {60, 60})));
 
         const DescendantForest descendant_forest(simulation);
 
@@ -412,6 +415,58 @@ BOOST_AUTO_TEST_CASE(target_regions_spanning_fragments)
     BOOST_REQUIRE_GT(flanking_depth, 0);
     BOOST_CHECK_GT(deleted_depth / flanking_depth, 0.4);
     BOOST_CHECK_LT(deleted_depth / flanking_depth, 0.6);
+}
+
+BOOST_AUTO_TEST_CASE(not_enough_DNA)
+{
+    using namespace CLONES::Mutations;
+    using namespace CLONES::Mutations::SequencingSimulations;
+
+    const GenomicRegion chr2_target{2, 50, 350};
+
+    std::ostringstream progress_stream;
+
+    // the sample does not contain enough DNA to reach such a coverage
+    // without PCR amplification
+    auto simulator = get_simulator("not_enough");
+    BOOST_CHECK_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, 10000,
+                                false, 1.0, true, true, "chr_", false, false,
+                                progress_stream, true),
+                      NotEnoughDNA);
+
+    // the default target regions behave in the same way
+    auto default_simulator = get_simulator("not_enough_default");
+    BOOST_CHECK_THROW(default_simulator(sequencer(), forest, {1, 2}, 10000, false, 1.0,
+                                        true, true, "chr_", false, false,
+                                        progress_stream, true),
+                      NotEnoughDNA);
+}
+
+BOOST_AUTO_TEST_CASE(templates_bounded_by_sample_DNA)
+{
+    using namespace CLONES::Mutations;
+
+    const GenomicRegion chr2_target{2, 50, 350};
+
+    std::ostringstream progress_stream;
+
+    // a coverage close to the maximum one, i.e., about 238, is reachable
+    // and the number of templates never exceeds those available in the sample
+    auto simulator = get_simulator("bounded");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, 230,
+                                     false, 1.0, true, true, "chr_", false, false,
+                                     progress_stream, true));
+
+    // each base in the target can be sequenced at most once per allele, so the
+    // total size of the reads cannot exceed the sample DNA in the target
+    size_t total_read_size{0};
+    for (const auto& read : get_reads("bounded")) {
+        BOOST_CHECK_EQUAL(read.chr_id, 2);
+        total_read_size += read.end - read.begin + 1;
+    }
+
+    BOOST_CHECK_GT(total_read_size, 0);
+    BOOST_CHECK_LE(total_read_size, static_cast<size_t>(238.5 * chr2_target.size()));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
