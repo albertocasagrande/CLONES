@@ -2,8 +2,8 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines genome DNA fragments
- * @version 1.4
- * @date 2026-09-24
+ * @version 1.5
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -33,6 +33,8 @@
 
 #include <string>
 #include <vector>
+#include <memory>
+#include <limits>
 
 #include "sid.hpp"
 #include "genomic_position.hpp"
@@ -120,8 +122,26 @@ class GenomeFragment
     std::vector<SID> mutations;         //!< The mutations in the fragment
 
     std::string nucleotides;            //!< The nucleotide sequence
+
+    /**
+     * @brief The alignment data that do not change after construction
+     *
+     * The data in this structure are set by the fragment constructor and
+     * never change afterwards. Thus, the fragment copies share them.
+     */
+    struct ReferenceAlignment
+    {
+        std::string reference;              //!< The reference sequence mapped over the fragment
+        std::vector<size_t> ref_position;   //!< The `reference` position of each sequence base
+        std::vector<size_t> alignment_index;    //!< The alignment index of each sequence base
+    };
+
+    //! The `ref_position` value of the inserted bases
+    static constexpr size_t no_ref_position = std::numeric_limits<size_t>::max();
+
+    std::shared_ptr<const ReferenceAlignment> ref_alignment;  //!< The shared alignment data
+
     std::vector<MatchingType> alignment;    //!< The alignment to the reference
-    std::vector<size_t> alignment_index;    //!< The alignment index of each sequence base
     std::vector<MutationBaseIndex> mutation_index;     //!< The mutation index of each sequence base
 
     /**
@@ -133,7 +153,9 @@ class GenomeFragment
      * genome fragment and the corresponding position in the reference,
      * respectively.
      *
-     * @param reference is the reference
+     * @param reference_seq is the reference sequence
+     * @param new_ref_alignment is the alignment data under construction,
+     *   which are extended by the copied bases
      * @param up_to_pos is reference position up to which the reference
      *   must be copied
      * @param genome_pos is the first position of the genome fragment
@@ -141,8 +163,32 @@ class GenomeFragment
      * @param reference_pos is the first position of the reference to be
      *   copied
      */
-    void copy_reference(const std::string& reference, const size_t length,
-                        size_t& genome_pos, size_t& reference_pos);
+    void copy_reference(const std::string& reference_seq, ReferenceAlignment& new_ref_alignment,
+                        const size_t length, size_t& genome_pos, size_t& reference_pos);
+
+    /**
+     * @brief Align the altered sequence of a mutation to the reference
+     *
+     * This method extends the alignment by the altered sequence of a
+     * mutation that has been copied in the genome fragment.
+     *
+     * @param new_ref_alignment is the alignment data under construction,
+     *   which are extended by the mutation bases
+     * @param mutation is the mutation
+     * @param frag_pos is the genome fragment position of the first base
+     *   of the mutation altered sequence
+     * @param to_be_copied is the number of bases of the mutation altered
+     *   sequence that have been copied in the genome fragment
+     * @param last_base is the reference position of the last base
+     *   covered by the genome fragment, which is increased by the number
+     *   of deleted bases
+     * @param is_the_last is a Boolean flag that is `true` if and only if
+     *   the mutation altered sequence reaches the genome fragment end
+     */
+    void update_alignment(ReferenceAlignment& new_ref_alignment,
+                          const SID& mutation, const size_t& frag_pos,
+                          const size_t& to_be_copied, size_t& last_base,
+                          const bool is_the_last);
 
     /**
      * @brief Remove the mutation in a genome fragment position
@@ -269,6 +315,11 @@ public:
 
     /**
      * @brief Alter one of the bases
+     *
+     * The alignment of the altered base is updated according to the
+     * new base: a matched or mismatched base becomes a match if and only
+     * if the new base equals the corresponding reference base, while an
+     * inserted base remains an insertion.
      *
      * @param pos is the position of the base
      * @param base is the new base

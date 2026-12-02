@@ -2,7 +2,7 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing genome fragments
- * @version 1.0
+ * @version 1.1
  * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
@@ -421,11 +421,111 @@ BOOST_AUTO_TEST_CASE(reference_base)
     BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 1);
     BOOST_CHECK(fragment.get_mutations().empty());
 
-    // the base remains a mismatch even when it is restored
+    // a mismatch replaced by another non-reference base remains a mismatch
+    fragment.alter_base(2, 'G');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AAGCGGTTAC");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X7M");
+
+    // restoring the reference base turns the mismatch into a match
     fragment.alter_base(2, 'C');
 
     BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACCGGTTAC");
-    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X7M");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "10M");
+    BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(base_after_deletion)
+{
+    MutationMap somatic;
+    add_SID(somatic, 3, "CCGG", "C");
+
+    // fragment base 3 is aligned to reference position 7
+    auto fragment = build_fragment(somatic, 1, 10);
+
+    fragment.alter_base(3, 'G');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACGTACGTT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M3D1X6M");
+
+    fragment.alter_base(3, 'T');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACTTACGTT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M3D7M");
+    BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 3);
+}
+
+BOOST_AUTO_TEST_CASE(base_after_insertion)
+{
+    MutationMap somatic;
+    add_SID(somatic, 3, "C", "CTTT");
+
+    // fragment base 6 is aligned to reference position 4
+    auto fragment = build_fragment(somatic, 1, 10);
+
+    fragment.alter_base(6, 'A');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACTTTAGGT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M3I1X3M");
+
+    fragment.alter_base(6, 'C');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACTTTCGGT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M3I4M");
+}
+
+BOOST_AUTO_TEST_CASE(base_of_multi_nucleotide_substitution)
+{
+    MutationMap somatic;
+    add_SID(somatic, 3, "CCG", "CTT");
+
+    auto fragment = build_fragment(somatic, 1, 8);
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M2X3M");
+
+    // restoring a reference base of the SID turns it into a match
+    fragment.alter_base(3, 'C');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACCTGTT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "4M1X3M");
+    BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 1);
+
+    BOOST_REQUIRE_EQUAL(fragment.get_mutations().size(), 1);
+    BOOST_CHECK_EQUAL(fragment.get_mutations()[0].alt, "CCT");
+
+    // altering the matching first base of the SID makes it a mismatch
+    fragment.alter_base(2, 'A');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AAACTGTT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X1M1X3M");
+}
+
+BOOST_AUTO_TEST_CASE(base_with_reference_offset)
+{
+    using namespace CLONES::Mutations;
+
+    MutationMap somatic;
+    add_SID(somatic, 8, "T", "A");
+
+    GenomeFragment fragment(reference_sequence.substr(4), 4, MutationMap(),
+                            somatic, GenomicPosition(1, 6), 6);
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "GTAACG");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X3M");
+
+    fragment.alter_base(4, 'T');
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X1M1X1M");
+
+    fragment.alter_base(4, 'C');
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "2M1X3M");
+
+    // restoring the SID reference base removes the SID
+    fragment.alter_base(2, 'T');
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "6M");
+    BOOST_CHECK(fragment.get_mutations().empty());
 }
 
 BOOST_AUTO_TEST_CASE(SNV_base)
@@ -473,6 +573,61 @@ BOOST_AUTO_TEST_CASE(SNV_restored)
     BOOST_REQUIRE_EQUAL(fragment.get_mutations().size(), 1);
     BOOST_CHECK_EQUAL(fragment.get_mutations()[0].position, 5);
     BOOST_CHECK_EQUAL(fragment.get_mutations()[0].alt, "T");
+}
+
+BOOST_AUTO_TEST_CASE(removed_SNV_base)
+{
+    MutationMap somatic;
+    add_SID(somatic, 2, "A", "G");
+    add_SID(somatic, 5, "G", "T");
+
+    auto fragment = build_fragment(somatic, 1, 10);
+
+    // removing the SID in position 2 moves the one in position 5
+    fragment.alter_base(1, 'A');
+
+    BOOST_REQUIRE_EQUAL(fragment.get_mutations().size(), 1);
+
+    // the base in position 2 no longer belongs to any SID
+    fragment.alter_base(1, 'C');
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "ACCCTGTTAC");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "1M1X2M1X5M");
+    BOOST_REQUIRE_EQUAL(fragment.get_mutations().size(), 1);
+    BOOST_CHECK_EQUAL(fragment.get_mutations()[0].position, 5);
+    BOOST_CHECK_EQUAL(fragment.get_mutations()[0].alt, "T");
+
+    fragment.alter_base(1, 'A');
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "4M1X5M");
+    BOOST_CHECK_EQUAL(fragment.get_mutations().size(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(copies)
+{
+    MutationMap somatic;
+    add_SID(somatic, 3, "CCGG", "C");
+
+    auto fragment = build_fragment(somatic, 1, 10);
+
+    // the copies are altered independently
+    auto copy = fragment;
+    copy.alter_base(3, 'G');
+
+    auto copy_of_copy = copy;
+    copy_of_copy.alter_base(3, 'T');
+
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M3D7M");
+    BOOST_CHECK_EQUAL(copy.get_sequence(), "AACGTACGTT");
+    BOOST_CHECK_EQUAL(copy.get_CIGAR(), "3M3D1X6M");
+    BOOST_CHECK_EQUAL(copy_of_copy.get_sequence(), "AACTTACGTT");
+    BOOST_CHECK_EQUAL(copy_of_copy.get_CIGAR(), "3M3D7M");
+
+    // the copies outlive the original fragment
+    fragment = CLONES::Mutations::GenomeFragment();
+    copy.alter_base(3, 'T');
+
+    BOOST_CHECK_EQUAL(copy.get_CIGAR(), "3M3D7M");
 }
 
 BOOST_AUTO_TEST_CASE(inserted_base)
@@ -708,6 +863,31 @@ BOOST_AUTO_TEST_CASE(random_fragments)
             for (const auto& mutation : fragment.get_mutations()) {
                 digest << mutation.position << mutation.ref << mutation.alt;
             }
+        }
+    }
+
+    // the alignment remains consistent after altering the fragment bases
+    for (size_t i=0; i<500; ++i) {
+        const ChrPosition begin = random(1, reference_size - 40);
+        const size_t size = random(1, 40);
+
+        BOOST_TEST_CONTEXT("altered fragment: begin " << begin << " size " << size) {
+            GenomeFragment fragment(reference, germline, somatic,
+                                    GenomicPosition(1, begin), size);
+
+            const auto original = fragment;
+            for (size_t j=random(1, 10); j>0; --j) {
+                fragment.alter_base(random(0, fragment.size()-1), random.base());
+            }
+            check_CIGAR_consistency(fragment, reference);
+
+            // restore the original bases
+            for (size_t pos=0; pos<fragment.size(); ++pos) {
+                fragment.alter_base(pos, original[pos]);
+            }
+            BOOST_CHECK_EQUAL(fragment.get_sequence(), original.get_sequence());
+            check_CIGAR_consistency(fragment, reference);
+            BOOST_CHECK_LE(fragment.Hamming_distance(), original.Hamming_distance());
         }
     }
 

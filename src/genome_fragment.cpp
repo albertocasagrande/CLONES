@@ -2,7 +2,7 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements genome DNA fragments
- * @version 1.7
+ * @version 1.8
  * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
@@ -29,6 +29,7 @@
  */
 
 #include <map>
+#include <string_view>
 
 #include "genome_fragment.hpp"
 #include "union_map_proxy.hpp"
@@ -58,20 +59,12 @@ size_t GenomeFragment::Hamming_distance() const
 
 GenomicRegion GenomeFragment::get_covered_reference_region() const
 {
-    if (alignment.size()==0) {
-        return {this->genomic_position, 0};
-    }
-
-    size_t seq_size{0};
-    for (const auto& matching : alignment) {
-        // if part of the sequence have been deleted
-        if (matching != MatchingType::INSERTION) { // i.e., MATCH || MISMATCH || DELETION
-            ++seq_size;
-        }
-    }
+    // the reference mapped over the fragment contains the matched,
+    // mismatched, and deleted bases, i.e., the covered ones
+    const size_t covered_size = (ref_alignment ? ref_alignment->reference.size() : 0);
 
     return {this->genomic_position,
-            static_cast<GenomicRegion::Length>(seq_size)};
+            static_cast<GenomicRegion::Length>(covered_size)};
 }
 
 std::list<GenomicRegion> GenomeFragment::get_contained_reference_regions() const
@@ -140,13 +133,28 @@ std::string GenomeFragment::get_CIGAR() const
     return oss.str();
 }
 
+/**
+ * @brief Check that the reference sequence of a mutation matches the reference
+ *
+ * @param reference_fragment is a fragment of the reference sequence
+ * @param fragment_offset is the offset of the reference fragment with
+ *   respect to the whole reference sequence
+ * @param mutation is the mutation to be validated
+ * @throw std::runtime_error the reference sequence of `mutation` does not
+ *   match the reference
+ */
 inline
-void validate_mutation(const std::string& reference, const SID& mutation)
+void validate_mutation(const std::string& reference_fragment,
+                       const size_t& fragment_offset, const SID& mutation)
 {
-    const auto length = std::min(mutation.ref.size(),
-                                 reference.size()-mutation.position-1);
+    // the index in `reference_fragment` of the first mutation base
+    const size_t first_index = mutation.position-1-fragment_offset;
 
-    std::string_view ref_substr(reference.c_str()+mutation.position-1, length);
+    std::string_view ref_substr;
+    if (first_index < reference_fragment.size()) {
+        ref_substr = std::string_view(reference_fragment).substr(first_index,
+                                                                 mutation.ref.size());
+    }
 
     if (ref_substr != mutation.ref) {
         std::ostringstream oss;
@@ -157,16 +165,19 @@ void validate_mutation(const std::string& reference, const SID& mutation)
     }
 }
 
-void GenomeFragment::copy_reference(const std::string& reference,
+void GenomeFragment::copy_reference(const std::string& reference_seq,
+                                     ReferenceAlignment& new_ref_alignment,
                                      const size_t up_to_index,
                                      size_t& mutated_pos, size_t& reference_pos)
 {
     // stop at the reference end: deletions may make a fragment require
     // reference bases beyond the end of the chromosome
-    for (; reference_pos <= up_to_index && reference_pos <= reference.size()
+    for (; reference_pos <= up_to_index && reference_pos <= reference_seq.size()
             && mutated_pos < nucleotides.size(); ++reference_pos,++mutated_pos) {
-        nucleotides[mutated_pos] = reference[reference_pos-1];
-        alignment_index.push_back(alignment.size());
+        new_ref_alignment.ref_position[mutated_pos] = new_ref_alignment.reference.size();
+        new_ref_alignment.reference.push_back(reference_seq[reference_pos-1]);
+        nucleotides[mutated_pos] = reference_seq[reference_pos-1];
+        new_ref_alignment.alignment_index.push_back(alignment.size());
         if (nucleotides[mutated_pos]=='N') {
             alignment.push_back(MatchingType::MISMATCH);
         } else {
@@ -191,12 +202,15 @@ size_t get_common_prefix_size(const std::string& a, const std::string& b)
     return max_size;
 }
 
-inline
-void update_alignment(std::vector<MatchingType>& alignment,
-                      std::vector<size_t>& alignment_index,
-                      const SID& mutation, const size_t& to_be_copied,
-                      size_t& last_base, const bool is_the_last)
+void GenomeFragment::update_alignment(ReferenceAlignment& new_ref_alignment,
+                                      const SID& mutation, const size_t& frag_pos,
+                                      const size_t& to_be_copied, size_t& last_base,
+                                      const bool is_the_last)
 {
+    auto& reference = new_ref_alignment.reference;
+    auto& ref_position = new_ref_alignment.ref_position;
+    auto& alignment_index = new_ref_alignment.alignment_index;
+
     size_t common_size = get_common_prefix_size(mutation.ref,
                                                 mutation.alt);
 
@@ -208,15 +222,20 @@ void update_alignment(std::vector<MatchingType>& alignment,
     for (; i<common_size; ++i) {
         alignment_index.push_back(alignment.size());
         alignment.push_back(MatchingType::MATCH);
+        ref_position[frag_pos+i] = reference.size();
+        reference.push_back(mutation.ref[i]);
     }
     for (; i<num_of_matches; ++i) {
         alignment_index.push_back(alignment.size());
         alignment.push_back(MatchingType::MISMATCH);
+        ref_position[frag_pos+i] = reference.size();
+        reference.push_back(mutation.ref[i]);
     }
     for (size_t i=num_of_matches; i<mutation.ref.size()
             && !is_the_last; ++i) {
         ++last_base;
         alignment.push_back(MatchingType::DELETION);
+        reference.push_back(mutation.ref[i]);
     }
     if (i==mutation.ref.size()) {
         for (size_t i=num_of_matches; i<to_be_copied; ++i) {
@@ -260,8 +279,12 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
     mutations = std::vector<SID>();
     nucleotides = std::string(size,'N');
     alignment.reserve(2*size);
-    alignment_index.reserve(size);
     mutation_index = std::vector<MutationBaseIndex>(size);
+
+    auto new_ref_alignment = std::make_shared<ReferenceAlignment>();
+    new_ref_alignment->reference.reserve(size);
+    new_ref_alignment->ref_position = std::vector<size_t>(size, no_ref_position);
+    new_ref_alignment->alignment_index.reserve(size);
 
     size_t frag_end=0, ref_end=this->genomic_position.position-fragment_offset;
     size_t last_base = std::min(this->genomic_position.position+size,
@@ -273,13 +296,14 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
         // copy from the reference up to the mutation begin
         const auto ref_up_to = std::min(static_cast<size_t>(it->first.position-1),
                                         last_base)-fragment_offset;
-        copy_reference(reference_fragment, ref_up_to, frag_end, ref_end);
+        copy_reference(reference_fragment, *new_ref_alignment, ref_up_to,
+                       frag_end, ref_end);
 
         if (frag_end < size) {
             const SID& mutation = *(it->second);
 
 #ifdef __DEBUG__
-            validate_mutation(reference, mutation);
+            validate_mutation(reference_fragment, fragment_offset, mutation);
 #endif // __DEBUG__
 
             // remove the reference from the mutated fragment
@@ -288,13 +312,14 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
             // add the altered sequence to the mutated fragment
             auto to_be_copied = std::min(mutation.alt.size(),
                                          size-frag_end);
+            const size_t mutation_begin = frag_end;
             nucleotides.replace(frag_end, to_be_copied, mutation.alt,
                                 0, to_be_copied);
             for (size_t i=0; i<to_be_copied; ++i) {
                 mutation_index[frag_end] = {mutations.size(), i};
                 ++frag_end;
             }
-            update_alignment(alignment, alignment_index, mutation,
+            update_alignment(*new_ref_alignment, mutation, mutation_begin,
                              to_be_copied, last_base, size<=frag_end);
 
             mutations.push_back(mutation);
@@ -306,29 +331,37 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
     // copy from the reference until the last base
     if (frag_end < size) {
         last_base = ref_end + (size - frag_end) - 1;
-        copy_reference(reference_fragment, last_base, frag_end, ref_end);
+        copy_reference(reference_fragment, *new_ref_alignment, last_base,
+                       frag_end, ref_end);
     }
 
     nucleotides.resize(frag_end);
     mutation_index.resize(frag_end);
+    new_ref_alignment->ref_position.resize(frag_end);
+
+    ref_alignment = std::move(new_ref_alignment);
 }
 
 void GenomeFragment::remove_mutation(const size_t& pos)
 {
-    MutationBaseIndex& mb_index = mutation_index[pos];
+    const size_t removed_index = mutation_index[pos].index;
+    const size_t last_index = mutations.size()-1;
 
-    for (size_t i = 0; i < mutation_index.size(); ++i) {
-        MutationBaseIndex& mb_index2 = mutation_index[i];
-        if (mb_index2.is_valid()) {
-            if (mb_index2.index == mutations.size()-1) {
-                mb_index2.index = mb_index.index;
+    for (auto& mb_index : mutation_index) {
+        if (mb_index.is_valid()) {
+            if (mb_index.index == removed_index) {
+                // the bases of the removed mutation belong to no mutation
+                mb_index = MutationBaseIndex();
+            } else if (mb_index.index == last_index) {
+                // the last mutation replaces the removed one
+                mb_index.index = removed_index;
             }
         }
     }
 
-    std::swap(mutations[mb_index.index], mutations[mutations.size()-1]);
+    std::swap(mutations[removed_index], mutations[last_index]);
 
-    mutations.resize(mutations.size()-1);
+    mutations.pop_back();
 }
 
 void GenomeFragment::alter_base(const size_t pos, const char base)
@@ -336,9 +369,16 @@ void GenomeFragment::alter_base(const size_t pos, const char base)
     if (nucleotides[pos] != base) {
         nucleotides[pos] = base;
 
-        auto& match_type = alignment[alignment_index[pos]];
-        if (match_type == MatchingType::MATCH) {
-            match_type = MatchingType::MISMATCH;
+        // inserted bases remain insertions, while matched and mismatched
+        // bases are compared to the corresponding reference base
+        auto& match_type = alignment[ref_alignment->alignment_index[pos]];
+        if (match_type != MatchingType::INSERTION) {
+            const char ref_base = ref_alignment->reference[ref_alignment->ref_position[pos]];
+            if (base == ref_base && base != 'N') {
+                match_type = MatchingType::MATCH;
+            } else {
+                match_type = MatchingType::MISMATCH;
+            }
         }
 
         MutationBaseIndex mb_index = mutation_index[pos];
@@ -350,12 +390,9 @@ void GenomeFragment::alter_base(const size_t pos, const char base)
                 mutation.cause = mutation.cause + " + errors";
             }
 
-            if (mb_index.base_pos == 0 && base == mutation.ref[0]) {
-                alignment[alignment_index[pos]] = MatchingType::MATCH;
-
-                if (mutation.alt.size()==1) {
-                    remove_mutation(pos);
-                }
+            if (mb_index.base_pos == 0 && base == mutation.ref[0]
+                    && mutation.alt.size()==1) {
+                remove_mutation(pos);
             }
         }
     }
