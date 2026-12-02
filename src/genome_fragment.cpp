@@ -2,8 +2,8 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements genome DNA fragments
- * @version 1.6
- * @date 2026-11-18
+ * @version 1.7
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -288,7 +288,8 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
             // add the altered sequence to the mutated fragment
             auto to_be_copied = std::min(mutation.alt.size(),
                                          size-frag_end);
-            nucleotides.replace(frag_end, to_be_copied, mutation.alt);
+            nucleotides.replace(frag_end, to_be_copied, mutation.alt,
+                                0, to_be_copied);
             for (size_t i=0; i<to_be_copied; ++i) {
                 mutation_index[frag_end] = {mutations.size(), i};
                 ++frag_end;
@@ -303,8 +304,10 @@ GenomeFragment::GenomeFragment(const std::string& reference_fragment,
     }
 
     // copy from the reference until the last base
-    last_base = size - frag_end - 1 + ref_end + fragment_offset;
-    copy_reference(reference_fragment, last_base, frag_end, ref_end);
+    if (frag_end < size) {
+        last_base = ref_end + (size - frag_end) - 1;
+        copy_reference(reference_fragment, last_base, frag_end, ref_end);
+    }
 
     nucleotides.resize(frag_end);
     mutation_index.resize(frag_end);

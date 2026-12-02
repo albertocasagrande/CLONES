@@ -2,8 +2,8 @@
  * @file utils.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines utility functions
- * @version 1.8
- * @date 2026-11-17
+ * @version 1.9
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -321,7 +321,7 @@ namespace std
  */
 inline bool is_suffix_of(const std::string& suffix, const std::string& text) {
     return ((text.size()>=suffix.size())
-            && (text.compare(text.size()-suffix.size(), suffix.size(), suffix)));
+            && (text.compare(text.size()-suffix.size(), suffix.size(), suffix)==0));
 }
 
 /**
