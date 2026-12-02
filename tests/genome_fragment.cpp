@@ -2,7 +2,7 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing genome fragments
- * @version 1.1
+ * @version 1.2
  * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
@@ -187,6 +187,30 @@ BOOST_AUTO_TEST_CASE(multi_nucleotide_substitution)
     BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 2);
 
     check_regions(fragment, {1, 8}, {{1, 8}});
+}
+
+BOOST_AUTO_TEST_CASE(substitution_with_reference_bases)
+{
+    // the last base of the SID equals the reference base
+    MutationMap somatic;
+    add_SID(somatic, 3, "CCG", "CTG");
+
+    const auto fragment = build_fragment(somatic, 1, 8);
+
+    BOOST_CHECK_EQUAL(fragment.get_sequence(), "AACTGGTT");
+    BOOST_CHECK_EQUAL(fragment.get_CIGAR(), "3M1X4M");
+    BOOST_CHECK_EQUAL(fragment.Hamming_distance(), 1);
+
+    // the first base of the SID differs from the reference base,
+    // while the following one is equal to it
+    MutationMap complex;
+    add_SID(complex, 3, "CCG", "TCA");
+
+    const auto complex_fragment = build_fragment(complex, 1, 8);
+
+    BOOST_CHECK_EQUAL(complex_fragment.get_sequence(), "AATCAGTT");
+    BOOST_CHECK_EQUAL(complex_fragment.get_CIGAR(), "2M1X1M1X3M");
+    BOOST_CHECK_EQUAL(complex_fragment.Hamming_distance(), 2);
 }
 
 BOOST_AUTO_TEST_CASE(insertion)
@@ -752,8 +776,12 @@ void check_CIGAR_consistency(const CLONES::Mutations::GenomeFragment& fragment,
                 matched += length;
                 break;
             case 'X':
-                seq_pos += length;
-                ref_pos += length;
+                for (size_t i=0; i<length; ++i, ++seq_pos, ++ref_pos) {
+                    BOOST_REQUIRE_LT(seq_pos, sequence.size());
+                    BOOST_REQUIRE_LE(ref_pos, reference.size());
+                    BOOST_CHECK(sequence[seq_pos] != reference[ref_pos-1]
+                                || sequence[seq_pos] == 'N');
+                }
                 matched += length;
                 num_of_edits += length;
                 break;
@@ -893,5 +921,5 @@ BOOST_AUTO_TEST_CASE(random_fragments)
 
     // the digest of the fragments computed by the reference implementation:
     // any change in the produced fragments changes it
-    BOOST_CHECK_EQUAL(digest.value, 16295153835447739608ULL);
+    BOOST_CHECK_EQUAL(digest.value, 14332262550238382414ULL);
 }

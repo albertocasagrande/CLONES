@@ -2,7 +2,7 @@
  * @file genome_fragment.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements genome DNA fragments
- * @version 1.8
+ * @version 1.9
  * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
@@ -186,22 +186,6 @@ void GenomeFragment::copy_reference(const std::string& reference_seq,
     }
 }
 
-size_t get_common_prefix_size(const std::string& a, const std::string& b)
-{
-    const size_t max_size = std::min(a.size(), b.size());
-
-    auto a_it = a.begin();
-    auto b_it = b.begin();
-
-    for (size_t i=0; i < max_size; ++i, ++a_it, ++b_it) {
-        if (*a_it != *b_it) {
-            return i;
-        }
-    }
-
-    return max_size;
-}
-
 void GenomeFragment::update_alignment(ReferenceAlignment& new_ref_alignment,
                                       const SID& mutation, const size_t& frag_pos,
                                       const size_t& to_be_copied, size_t& last_base,
@@ -211,23 +195,19 @@ void GenomeFragment::update_alignment(ReferenceAlignment& new_ref_alignment,
     auto& ref_position = new_ref_alignment.ref_position;
     auto& alignment_index = new_ref_alignment.alignment_index;
 
-    size_t common_size = get_common_prefix_size(mutation.ref,
-                                                mutation.alt);
-
-    common_size = std::min(common_size, to_be_copied);
-
     auto num_of_matches = std::min(mutation.ref.size(),
                                    to_be_copied);
+
+    // the bases aligned to the reference match it if and only if they
+    // equal the reference bases
     size_t i=0;
-    for (; i<common_size; ++i) {
-        alignment_index.push_back(alignment.size());
-        alignment.push_back(MatchingType::MATCH);
-        ref_position[frag_pos+i] = reference.size();
-        reference.push_back(mutation.ref[i]);
-    }
     for (; i<num_of_matches; ++i) {
         alignment_index.push_back(alignment.size());
-        alignment.push_back(MatchingType::MISMATCH);
+        if (mutation.alt[i] == mutation.ref[i] && mutation.alt[i] != 'N') {
+            alignment.push_back(MatchingType::MATCH);
+        } else {
+            alignment.push_back(MatchingType::MISMATCH);
+        }
         ref_position[frag_pos+i] = reference.size();
         reference.push_back(mutation.ref[i]);
     }
