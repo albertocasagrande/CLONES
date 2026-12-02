@@ -2,8 +2,8 @@
  * @file sampling.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing sampling functions
- * @version 1.0
- * @date 2026-11-24
+ * @version 1.1
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -170,16 +170,19 @@ BOOST_AUTO_TEST_CASE(sample_distinct_uniform_subsets)
 {
     // every k-subset of [0, n-1] has probability 1/binomial(n,k): Pearson's
     // chi-squared test with the critical values for a significance level of
-    // 0.1% and binomial(n,k)-1 degrees of freedom
+    // 10^-6 and binomial(n,k)-1 degrees of freedom. The samples depend on the
+    // standard library implementation of `std::uniform_int_distribution`, so
+    // the false failure probability must be negligible for any sequence of
+    // samples
     struct Case {
         size_t n, k;
         double critical_value;
     };
 
-    const std::vector<Case> cases{{5, 2, 27.877},    //  9 degrees of freedom
-                                  {6, 3, 43.820},    // 19 degrees of freedom
-                                  {7, 6, 22.458},    //  6 degrees of freedom
-                                  {8, 1, 24.322}};   //  7 degrees of freedom
+    const std::vector<Case> cases{{5, 2, 44.811},    //  9 degrees of freedom
+                                  {6, 3, 63.677},    // 19 degrees of freedom
+                                  {7, 6, 38.258},    //  6 degrees of freedom
+                                  {8, 1, 40.522}};   //  7 degrees of freedom
 
     const size_t num_of_samples = 200000;
 

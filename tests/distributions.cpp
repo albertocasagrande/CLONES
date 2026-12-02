@@ -2,8 +2,8 @@
  * @file distributions.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing distribution functions and classes
- * @version 1.3
- * @date 2026-11-23
+ * @version 1.4
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -363,11 +363,21 @@ void check_sample_moments(const dist_type& dist, const size_t num_of_samples,
 
     // two passes: E[X^2] - E[X]^2 cancels when the stddev is small with
     // respect to the mean
-    double sample_variance{0};
+    double sample_variance{0}, sample_4th_moment{0};
     for (const auto& sample : samples) {
-        sample_variance += (sample - sample_mean) * (sample - sample_mean);
+        const double square_deviation = (sample - sample_mean) * (sample - sample_mean);
+        sample_variance += square_deviation;
+        sample_4th_moment += square_deviation * square_deviation;
     }
-    const double sample_stddev = std::sqrt(sample_variance / num_of_samples);
+    sample_variance /= num_of_samples;
+    sample_4th_moment /= num_of_samples;
+    const double sample_stddev = std::sqrt(sample_variance);
+
+    // the standard error of the sample standard deviation: the standard error
+    // of the sample variance is sqrt((m4 - s^4)/n) and the delta method divides
+    // it by 2s
+    const double stddev_std_error = std::sqrt((sample_4th_moment - sample_variance * sample_variance)
+                                              / num_of_samples) / (2 * sample_stddev);
 
     BOOST_CHECK_GE(*min_value, dist.get_a());
     BOOST_CHECK_LE(*max_value, dist.get_b());
@@ -375,7 +385,11 @@ void check_sample_moments(const dist_type& dist, const size_t num_of_samples,
     // the sample mean is within 5 standard errors from the mean
     BOOST_CHECK_SMALL(sample_mean - dist.mean(),
                       5 * dist.stddev() / std::sqrt(num_of_samples));
-    BOOST_CHECK_CLOSE(sample_stddev, dist.stddev(), 1.0);
+    // the sample standard deviation is within 5 standard errors from the
+    // standard deviation: the samples depend on the standard library
+    // implementation of the random distributions, so the tolerance must
+    // not be tuned on a specific sequence of samples
+    BOOST_CHECK_SMALL(sample_stddev - dist.stddev(), 5 * stddev_std_error);
 }
 
 BOOST_AUTO_TEST_CASE(truncated_normal_sampling)
@@ -423,8 +437,10 @@ BOOST_AUTO_TEST_CASE(truncated_normal_sampling_distribution)
     const size_t num_of_samples = 100000;
 
     // the critical value of the Kolmogorov-Smirnov statistic for a
-    // significance level of 0.1%
-    const double critical_value = 1.95 / std::sqrt(num_of_samples);
+    // significance level of 10^-6: the samples depend on the standard library
+    // implementation of the random distributions, so the false failure
+    // probability must be negligible for any sequence of samples
+    const double critical_value = 2.6934 / std::sqrt(num_of_samples);
 
     std::mt19937_64 generator(0);
 

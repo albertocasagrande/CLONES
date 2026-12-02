@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.3
- * @date 2026-12-01
+ * @version 1.4
+ * @date 2026-12-02
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -134,15 +134,19 @@ BOOST_AUTO_TEST_CASE(genome_fragment_at_chromosome_end)
  * deletion of the positions 150-249 of chromosome 2 on allele 0. Hence,
  * every sampled cell has two alleles per chromosome and allele 0 of
  * chromosome 2 consists of two fragments, i.e., [1,149] and [250,400].
- * The sample contains enough cells to support, without PCR amplification,
- * a coverage of about 265 over the whole genome and of about 238 over the
- * region [50,350] of chromosome 2.
+ * The number of sampled cells depends on the random number distributions
+ * of the standard library. Thus, the tests derive the coverages from
+ * the maximum coverage that the sample supports without PCR amplification.
  */
 struct ReadSimulatorFixture
 {
     TemporaryDirectory tmp_dir;     //!< The directory of the simulation data
     std::filesystem::path reference;    //!< The reference genome FASTA file
     CLONES::Mutations::PhylogeneticForest forest;   //!< The phylogenetic forest
+    size_t num_of_cells;            //!< The number of sampled cells
+
+    //! The chromosome sizes
+    static constexpr CLONES::Mutations::ChrPosition chr_sizes[] = {300, 400};
 
     //! The deletion in chromosome 2
     static constexpr CLONES::Mutations::ChrPosition deletion_begin = 150,
@@ -165,8 +169,9 @@ struct ReadSimulatorFixture
     {
         const size_t line_size = 60;
 
+        // the output of `std::mt19937_64` is defined by the standard, while
+        // that of `std::uniform_int_distribution` depends on the library
         std::mt19937_64 generator(0);
-        std::uniform_int_distribution<size_t> base_dist(0, 3);
 
         std::ofstream FASTA_stream(path);
         for (const auto& [name, size] : chr_sizes) {
@@ -176,7 +181,7 @@ struct ReadSimulatorFixture
                 if (i % line_size == 0) {
                     FASTA_stream << std::endl;
                 }
-                FASTA_stream << "ACGT"[base_dist(generator)];
+                FASTA_stream << "ACGT"[generator() % 4];
             }
             FASTA_stream << std::endl;
         }
@@ -190,7 +195,7 @@ struct ReadSimulatorFixture
         using namespace CLONES::Mutants::Evolutions;
         using namespace CLONES::Mutations;
 
-        write_reference(reference, {{"1", 300}, {"2", 400}});
+        write_reference(reference, {{"1", chr_sizes[0]}, {"2", chr_sizes[1]}});
 
         TissueSimulation simulation(tmp_dir.path() / "tissue", 0);
 
@@ -229,6 +234,90 @@ struct ReadSimulatorFixture
                                 mutational_properties, germline, DriverStorage());
 
         forest = engine.place_mutations(descendant_forest, 0, 0);
+
+        num_of_cells = forest.num_of_leaves();
+
+        // the tests require high coverages
+        BOOST_REQUIRE_GE(num_of_cells, 50);
+    }
+
+    /**
+     * @brief Trim target regions to the chromosomes
+     *
+     * @param target_regions are the target regions
+     * @return the target regions trimmed to the chromosome ends. The
+     *   regions beyond the chromosome ends are dropped.
+     */
+    static std::vector<std::pair<CLONES::Mutations::ChromosomeId,
+                                 std::pair<size_t, size_t>>>
+    trim(const std::vector<CLONES::Mutations::GenomicRegion>& target_regions)
+    {
+        std::vector<std::pair<CLONES::Mutations::ChromosomeId,
+                              std::pair<size_t, size_t>>> trimmed;
+        for (const auto& region : target_regions) {
+            const auto chr_id = region.get_chromosome_id();
+            const size_t chr_size = chr_sizes[chr_id-1];
+            if (region.begin() <= chr_size) {
+                trimmed.push_back({chr_id, {region.begin(),
+                                            std::min(static_cast<size_t>(region.end()), chr_size)}});
+            }
+        }
+
+        return trimmed;
+    }
+
+    /**
+     * @brief Get the sample DNA quantity in target regions
+     *
+     * Every sampled cell has two alleles per chromosome, but allele 0 of
+     * chromosome 2 lacks the deleted region.
+     *
+     * @param target_regions are the target regions
+     * @return the number of bases in the target regions of all the sampled cells
+     */
+    size_t get_sample_DNA(const std::vector<CLONES::Mutations::GenomicRegion>& target_regions) const
+    {
+        const size_t deletion_end = deletion_begin + deletion_length - 1;
+
+        size_t cell_DNA{0};
+        for (const auto& [chr_id, region] : trim(target_regions)) {
+            const auto& [begin, end] = region;
+
+            cell_DNA += 2*(end - begin + 1);
+            if (chr_id == 2 && begin <= deletion_end && deletion_begin <= end) {
+                cell_DNA -= std::min(end, deletion_end) - std::max(begin, static_cast<size_t>(deletion_begin)) + 1;
+            }
+        }
+
+        return num_of_cells * cell_DNA;
+    }
+
+    /**
+     * @brief Get the total size of target regions
+     *
+     * @param target_regions are the target regions
+     * @return the number of reference bases in the target regions
+     */
+    static size_t get_target_size(const std::vector<CLONES::Mutations::GenomicRegion>& target_regions)
+    {
+        size_t target_size{0};
+        for (const auto& [chr_id, region] : trim(target_regions)) {
+            target_size += region.second - region.first + 1;
+        }
+
+        return target_size;
+    }
+
+    /**
+     * @brief Get the maximum coverage reachable without PCR amplification
+     *
+     * @param target_regions are the target regions
+     * @return the maximum coverage that the sample supports over `target_regions`
+     */
+    double get_max_coverage(const std::vector<CLONES::Mutations::GenomicRegion>& target_regions) const
+    {
+        return static_cast<double>(get_sample_DNA(target_regions))
+                    / get_target_size(target_regions);
     }
 
     /**
@@ -347,8 +436,10 @@ BOOST_AUTO_TEST_CASE(reads_in_target_regions)
 
     std::ostringstream progress_stream;
 
+    const double coverage = get_max_coverage(target_regions) / 5;
+
     auto simulator = get_simulator("targets");
-    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, {1, 2}, 50,
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, {1, 2}, coverage,
                                      false, 1.0, true, true, "chr_", false, false,
                                      progress_stream, true));
 
@@ -381,8 +472,10 @@ BOOST_AUTO_TEST_CASE(target_regions_spanning_fragments)
 
     std::ostringstream progress_stream;
 
+    const double coverage = 0.8 * get_max_coverage({chr2_target});
+
     auto simulator = get_simulator("spanning");
-    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, 200,
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, coverage,
                                      false, 1.0, true, true, "chr_", false, false,
                                      progress_stream, true));
 
@@ -426,17 +519,21 @@ BOOST_AUTO_TEST_CASE(not_enough_DNA)
 
     std::ostringstream progress_stream;
 
-    // the sample does not contain enough DNA to reach such a coverage
-    // without PCR amplification
+    // the sample does not contain enough DNA to slightly exceed the maximum
+    // coverage without PCR amplification
     auto simulator = get_simulator("not_enough");
-    BOOST_CHECK_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, 10000,
+    BOOST_CHECK_THROW(simulator(sequencer(), forest, {chr2_target}, {2},
+                                1.01 * get_max_coverage({chr2_target}),
                                 false, 1.0, true, true, "chr_", false, false,
                                 progress_stream, true),
                       NotEnoughDNA);
 
-    // the default target regions behave in the same way
+    // the default target regions, i.e., the whole chromosomes, behave in the same way
+    const std::vector<GenomicRegion> whole_genome{{1, 1, chr_sizes[0]}, {2, 1, chr_sizes[1]}};
+
     auto default_simulator = get_simulator("not_enough_default");
-    BOOST_CHECK_THROW(default_simulator(sequencer(), forest, {1, 2}, 10000, false, 1.0,
+    BOOST_CHECK_THROW(default_simulator(sequencer(), forest, {1, 2},
+                                        1.01 * get_max_coverage(whole_genome), false, 1.0,
                                         true, true, "chr_", false, false,
                                         progress_stream, true),
                       NotEnoughDNA);
@@ -450,10 +547,11 @@ BOOST_AUTO_TEST_CASE(templates_bounded_by_sample_DNA)
 
     std::ostringstream progress_stream;
 
-    // a coverage close to the maximum one, i.e., about 238, is reachable
-    // and the number of templates never exceeds those available in the sample
+    // a coverage close to the maximum one is reachable and the number of
+    // templates never exceeds those available in the sample
     auto simulator = get_simulator("bounded");
-    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {chr2_target}, {2}, 230,
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {chr2_target}, {2},
+                                     0.99 * get_max_coverage({chr2_target}),
                                      false, 1.0, true, true, "chr_", false, false,
                                      progress_stream, true));
 
@@ -466,7 +564,7 @@ BOOST_AUTO_TEST_CASE(templates_bounded_by_sample_DNA)
     }
 
     BOOST_CHECK_GT(total_read_size, 0);
-    BOOST_CHECK_LE(total_read_size, static_cast<size_t>(238.5 * chr2_target.size()));
+    BOOST_CHECK_LE(total_read_size, get_sample_DNA({chr2_target}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

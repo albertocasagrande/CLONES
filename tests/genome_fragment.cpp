@@ -905,7 +905,10 @@ BOOST_AUTO_TEST_CASE(random_fragments)
 
             const auto original = fragment;
             for (size_t j=random(1, 10); j>0; --j) {
-                fragment.alter_base(random(0, fragment.size()-1), random.base());
+                // draw the position before the base: the evaluation order of
+                // function arguments is unspecified
+                const size_t pos = random(0, fragment.size()-1);
+                fragment.alter_base(pos, random.base());
             }
             check_CIGAR_consistency(fragment, reference);
 
