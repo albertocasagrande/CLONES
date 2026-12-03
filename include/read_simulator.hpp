@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.45
- * @date 2026-12-01
+ * @version 1.46
+ * @date 2026-12-03
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -80,7 +80,7 @@ namespace SequencingSimulations
 
 /**
  * @brief An exception to signal not enough DNA
- * 
+ *
  * This class represents an exception that is thrown when
  * there is not enough DNA to satisfy a sequencing request.
  */
@@ -90,14 +90,14 @@ public:
 
     /**
      * @brief A constructor
-     * 
+     *
      * @param msg is the exception message
      */
     explicit NotEnoughDNA(const std::string msg);
 
     /**
      * @brief A constructor
-     * 
+     *
      * @param msg is the exception message
      */
     explicit NotEnoughDNA(const char* msg);
@@ -1268,6 +1268,11 @@ private:
 
     std::string template_name_prefix;   //!< The template name prefix
 
+    size_t PCR_cycles;      //!< The total number of PCR cycles
+    std::bernoulli_distribution PCR_efficiency_dist;     //!< The probability distribution that a fragment has to be duplicated by PCR
+    double PCR_error_rate;      //!< The PCR error rate
+    std::geometric_distribution<size_t> PCR_error_dist;  //!< The probability distribution of the distance among PCR errors
+
     /**
      * @brief A structure to maintain read simulation data
      */
@@ -1425,39 +1430,203 @@ private:
                           const ChrPosition& insert_begin_pos, const size_t& insert_size,
                           std::ostream* SAM_stream, const std::string& sample_name="")
     {
-        const auto insert_read_data = get_insert_read_data(insert_begin_pos, insert_size);
+        std::vector<GenomeFragment> reads;
+        const auto insert_data = get_insert_read_data(insert_begin_pos, insert_size);
 
-        const size_t template_id = num_of_reads/insert_read_data.size();
-        const std::string template_name = get_template_name(chr_data.chr_id, template_id);
-        GenomeFragment read[2];
-        std::string qual[2];
-        size_t hamming_dist[2];
-        size_t over_threshold{0};
-        for (size_t i=0; i<insert_read_data.size(); ++i) {
-            const auto& read_first_position = insert_read_data[i].second;
+        for (const auto& read_data : insert_data) {
+            const auto& read_first_position = read_data.second;
 
             const GenomicPosition genomic_position{chr_data.chr_id, read_first_position};
 
-            read[i] = GenomeFragment{chr_data.nucleotides, germline_mutations,
-                                     somatic_mutations, genomic_position, read_size};
+            reads.emplace_back(chr_data.nucleotides, germline_mutations,
+                               somatic_mutations, genomic_position, read_size);
+        }
 
-            qual[i] = sequencer.simulate_seq(read[i], i==1);
-            hamming_dist[i] = read[i].Hamming_distance();
+        amplify_and_sequence(sequencer, chr_statistics, chr_data, cell_id,
+                             insert_data, reads, insert_size, sample_name,
+                             PCR_cycles, SAM_stream);
+    }
 
-            if (hamming_dist[i] < hamming_distance_threshold) {
-                ++over_threshold;
+    /**
+     * @brief Add a PCR switch error in a fragment
+     *
+     * @param fragment is the fragment in which the PCR error is added
+     * @param pos is the position in which the PCR switch error is added.
+     *    If @p pos is not a valid position for @p fragment , then no
+     *    error is added
+     */
+    static void add_PCR_switch_error(GenomeFragment& fragment, const size_t& pos)
+    {
+        if (pos>=fragment.size()) {
+            return;
+        }
 
-                chr_statistics.add(read[i]);
+        auto nucleotide = fragment[pos];
+
+        switch (nucleotide) {
+            case 'A':
+            case 'a':
+                fragment.alter_base(pos, 'G');
+                break;
+            case 'G':
+            case 'g':
+                fragment.alter_base(pos, 'A');
+                break;
+            case 'T':
+            case 't':
+                fragment.alter_base(pos, 'C');
+                break;
+            case 'C':
+            case 'c':
+                fragment.alter_base(pos, 'T');
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * @brief Amplify the fragment reads
+     *
+     * @param reads is the vector of the fragment reads
+     * @return the vector of the amplified reads
+     */
+    std::vector<GenomeFragment> amplify(const std::vector<GenomeFragment>& reads)
+    {
+        std::vector<GenomeFragment> amplified_reads{reads};
+
+        if (PCR_error_rate > 0) {
+            for (auto& amplified_read : amplified_reads) {
+                size_t pos{0};
+
+                do {
+                    pos += PCR_error_dist(random_generator);
+
+                    add_PCR_switch_error(amplified_read, pos);
+
+                    pos += 1;
+                } while (pos<amplified_read.size());
             }
         }
 
+        return amplified_reads;
+    }
+
+    /**
+     * @brief Simulate PCR of the reads of an insert and then sequence them
+     *
+     * @tparam SEQUENCER is the sequencer model type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in,out] chr_statistics are the chromosome statistics about a tissue sample
+     * @param[in] chr_data is the data about the chromosome from which the simulated
+     *   template come from
+     * @param[in] cell_id is the identifier of the fragment cell
+     * @param[in] insert_data is the vector of the insert read size
+     * @param[in] reads is the vector of the insert reads
+     * @param[in] sample_name is the tissue sample name
+     * @param PCR_cycles_to_perform is the number of PCR cycle to perform before the
+     *    sequencing the reads
+     * @param[out] SAM_stream is a pointer to a SAM stream. If `SAM_stream` is
+     *   different from `nullptr` and the hamming distance between the produced read
+     *   and the reference fragment is below the threshold, the read alignments is
+     *   written in the SAM stream
+     */
+    template<typename SEQUENCER,
+             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    void amplify_and_sequence(SEQUENCER& sequencer, ChrSampleStatistics& chr_statistics,
+                              const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
+                              const CLONES::Mutants::CellId& cell_id,
+                              const std::vector<std::pair<int, ChrPosition>>& insert_data,
+                              const std::vector<GenomeFragment>& reads, const size_t& insert_size,
+                              const std::string& sample_name, const size_t PCR_cycles_to_perform,
+                              std::ostream* SAM_stream)
+    {
+        if (PCR_cycles_to_perform == 0) {
+            sequence_insert_reads(sequencer, chr_statistics, chr_data, cell_id,
+                                  insert_data, reads, insert_size, sample_name,
+                                  SAM_stream);
+
+            return;
+        }
+
+        amplify_and_sequence(sequencer, chr_statistics, chr_data, cell_id,
+                             insert_data, reads, insert_size, sample_name,
+                             PCR_cycles_to_perform-1, SAM_stream);
+
+        if (PCR_efficiency_dist(random_generator)) {
+            auto amplified_reads = amplify(reads);
+
+            amplify_and_sequence(sequencer, chr_statistics, chr_data, cell_id,
+                                 insert_data, amplified_reads, insert_size,
+                                 sample_name, PCR_cycles_to_perform-1, SAM_stream);
+        }
+    }
+
+    /**
+     * @brief Sequence the insert reads
+     * 
+     * This method simulate the sequencing of two reads adding sequencing error and
+     * producing their quality scores. When the SAM stream is available, the SAM read
+     * entries are also written in the SAM stream.
+     * 
+     * @tparam SEQUENCER is the sequencer model type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in,out] chr_statistics are the chromosome statistics about a tissue sample
+     * @param[in] chr_data is the data about the chromosome from which the simulated
+     *   template come from
+     * @param[in] cell_id is the identifier of the fragment cell
+     * @param[in] insert_data is the vector of the insert read size
+     * @param[in] reads is the vector of the insert reads
+     * @param[in] sample_name is the tissue sample name
+     * @param[out] SAM_stream is a pointer to a SAM stream. If `SAM_stream` is
+     *   different from `nullptr` and the hamming distance between the produced read
+     *   and the reference fragment is below the threshold, the read alignments is
+     *   written in the SAM stream
+     */
+    template<typename SEQUENCER,
+             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    void sequence_insert_reads(SEQUENCER& sequencer, ChrSampleStatistics& chr_statistics,
+                               const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
+                               const CLONES::Mutants::CellId& cell_id,
+                               const std::vector<std::pair<int, ChrPosition>>& insert_data,
+                               std::vector<GenomeFragment> reads, const size_t& insert_size,
+                               const std::string& sample_name, std::ostream* SAM_stream)
+    {
+        if (reads.size() == 0) {
+            return;
+        }
+
+        const auto& insert_chr_id = reads.front().get_genomic_position().chr_id;
+        const size_t template_id = num_of_reads/reads.size();
+
+        // update the number of reads
+        num_of_reads += ((read_type == ReadType::PAIRED_READ)?2:1);
+
+        const std::string template_name = get_template_name(insert_chr_id, template_id);
+
+        std::vector<std::string> quality;
+        std::vector<size_t> hamming_dist;
+
+        size_t over_threshold{0};
+        bool second{false};
+        for (auto& read : reads) {
+            quality.push_back(sequencer.simulate_seq(read, second));
+            hamming_dist.push_back(read.Hamming_distance());
+
+            if (hamming_dist.back() < hamming_distance_threshold) {
+                ++over_threshold;
+
+                chr_statistics.add(read);
+            }
+            second = true;
+        }
 
         if (SAM_stream != nullptr) {
-            for (size_t i=0; i<insert_read_data.size(); ++i) {
+            for (size_t i=0; i<reads.size(); ++i) {
                 if (hamming_dist[i] < hamming_distance_threshold) {
-                    const auto& genomic_position = read[i].get_genomic_position();
+                    const auto& genomic_position = reads[i].get_genomic_position();
 
-                    int flag = insert_read_data[i].first;
+                    int flag = insert_data[i].first;
 
                     const auto mapq = 33 + 60;
 
@@ -1470,9 +1639,9 @@ private:
                                 << '\t' << chr_data.name                // RNAME
                                 << '\t' << genomic_position.position    // POS
                                 << '\t' << mapq                         // MAPQ
-                                << '\t' << read[i].get_CIGAR();         // CIGAR
+                                << '\t' << reads[i].get_CIGAR();        // CIGAR
                     if (read_type == ReadType::PAIRED_READ && over_threshold > 1) {
-                        const auto paired_pos = read[1-i].get_genomic_position().position;
+                        const auto paired_pos = reads[1-i].get_genomic_position().position;
 
                         *SAM_stream << '\t' << '='               // RNEXT
                                     << '\t' << paired_pos        // PNEXT
@@ -1483,8 +1652,8 @@ private:
                                     << '\t' << '0'   // PNEXT
                                     << '\t' << '0';  // TLEN
                     }
-                    *SAM_stream << '\t' << read[i].get_sequence()  // SEQ
-                                << '\t' << qual[i];                // QUAL
+                    *SAM_stream << '\t' << reads[i].get_sequence() // SEQ
+                                << '\t' << quality[i];                // QUAL
 
                     // TAGS
                     if (sample_name.size()!=0) {
@@ -1502,7 +1671,7 @@ private:
 
     /**
      * @brief Get the fragment size threshold
-     * 
+     *
      * @return the minimum size of a fragment to produce an insert. For
      *   single-read sequencing, the function return the read size. The
      *   maximum among the read size and the insert size mean is, instead,
@@ -1513,7 +1682,7 @@ private:
         if (read_type==ReadType::SINGLE_READ || read_size>=insert_size_mean) {
             return read_size;
         }
-        
+
         return static_cast<size_t>(insert_size_mean);
     }
 
@@ -1656,7 +1825,7 @@ private:
                                  const AlleleFragment& fragment,
                                  const size_t& total_steps, size_t& steps,
                                  CLONES::UI::ProgressBar& progress_bar, std::ostream* SAM_stream)
-    {    
+    {
         if (fragment.size() >= get_fragment_size_threshold()
                 && sample_simulation_data.missing_templates > 0) {
             const double hit_probability = static_cast<double>(fragment.size())/
@@ -1688,7 +1857,7 @@ private:
                     // by the object
                     insert_size = static_cast<size_t>(std::round(insert_size_dist(random_generator)));
                 }
-                
+
                 if (insert_size + pos <= fragment.end()+1) {
 
                     if (germline_fragment != nullptr) {
@@ -1705,7 +1874,6 @@ private:
 
                     pos += insert_size;
 
-                    num_of_reads += ((read_type == ReadType::PAIRED_READ)?2:1);
                     --sample_simulation_data.missing_templates;
                 }
 
@@ -1730,7 +1898,7 @@ private:
      * @param[in] germline_chr_mut is a pointer to the germinal chromosome mutations of the
      *          considered cell. No germinal mutation is considered when it is set to `nullptr`
      * @param[in] chr_mutations are the somatic genome mutations of the considered cell
-     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing 
+     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
@@ -1763,7 +1931,7 @@ private:
                 const auto& germline_allele_id = allele.get_history().front();
                 germline_allele = &(germline_chr_mut->get_allele(germline_allele_id));
             }
-            
+
             auto target_it = chr_target_regions.begin();
             for (const auto& [position, fragment] : allele.get_fragments()) {
 
@@ -1832,7 +2000,7 @@ private:
      * @param[in] wild_type_genomes are the wild type genomes
      * @param[in] germline_chr_mut is a pointer to the germinal chromosome mutations of the
      *          considered cell. No germinal mutation is considered when it is set to `nullptr`
-     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing 
+     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
@@ -1883,7 +2051,7 @@ private:
      * @param[in] wild_type_genomes are the wild type genomes
      * @param[in] germline_chr_mut is a pointer to the germinal chromosome mutations of the
      *          considered cell. No germinal mutation is considered when it is set to `nullptr`
-     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing 
+     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
@@ -1936,7 +2104,7 @@ private:
      * @param[in] forest is the phylogenetic forest
      * @param[in] wild_type_genomes are the wild type genomes
      * @param[in] with_germinal_mutations is a Boolean flag to enable/disable germinal mutations
-     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing 
+     * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
@@ -2019,7 +2187,7 @@ private:
         progress_bar.set_message("Processing chr. " + chr_name);
 
         const auto target_regions_it = target_regions.find(chr_data.chr_id);
-        
+
         if (target_regions_it != target_regions.end()) {
             const auto& chr_target_regions = target_regions_it->second;
 
@@ -2092,11 +2260,11 @@ private:
 
     /**
      * @brief Record the quantity of DNA to be sequenced from a cell
-     * 
+     *
      * This method record the quantity of DNA to be sequenced from a cell
      * according to a set of target regions. This method also supports
      * sequencing partition by chromosome.
-     * 
+     *
      * @param sample_data is the structure storing the quantity of DNA
      *    to be sequenced according to `target_regions` and `chromosome_ids`
      * @param non_relevant_in_sample is the structure storing the quantity
@@ -2133,7 +2301,7 @@ private:
                                 && target_it->ends_before(fragment)) {
                             ++target_it;
                         }
-                        
+
                         // while the target region overlaps the fragment
                         while (target_it != chr_target_regions.end()
                                 && target_it->overlaps(fragment)) {
@@ -2165,10 +2333,10 @@ private:
 
     /**
      * @brief Trim the target regions
-     * 
+     *
      * This method trims the target regions according to a reference genome so that any
      * target region is contained in the associated chromosome.
-     * 
+     *
      * @param reference is a reference genome
      * @param target_regions is a vector of target regions
      * @return A vector of regions in the reference genome that exclusively contains
@@ -2207,9 +2375,9 @@ private:
 
     /**
      * @brief Get the total target size
-     * 
+     *
      * This method computes the sum of all target regions.
-     * 
+     *
      * @param target_regions are the target regions
      * @return the sum of all target regions.
      */
@@ -2257,7 +2425,7 @@ private:
      * contrary, the average coverage of the produced reads in the
      * regions `target_regions` should be that specified by the
      * parameter `coverage`.
-     * 
+     *
      * @param[in] seq_targets are the sequencing targets
      * @param[in] target_regions are the targeted regions
      * @param[in] chromosome_ids is the set of chromosome identifiers
@@ -2304,7 +2472,7 @@ private:
 
                 const double max_coverage = static_cast<double>(sample_data.non_covered_allelic_size)
                                                 / total_target_size;
-                
+
                 std::ostringstream oss;
                 oss << "The maximum coverage for sample \""
                     << sample_target.sample_name
@@ -2449,6 +2617,11 @@ private:
      * @param[in] read_size is the size of the output reads
      * @param[in] insert_size_distribution is the insert size distribution
      * @param[in] max_insert_size is the maximum size of the insert
+     * @param[in] num_of_PCR_cycles is the number of PCR cycles performed to amplify
+     *    the library after the fragmentation
+     * @param[in] PCR_efficiency is the probability that a fragment is duplicated
+     *    by PCR during a PCR cycle
+     * @param[in] PCR_error_rate is the PCR error rate
      * @param[in] mode is the SAM generator output mode
      * @param[in] save_coverage is a flag to enable/disable storage of coverage data
      * @param[in] template_name_prefix is the template name prefix
@@ -2456,9 +2629,11 @@ private:
      */
     ReadSimulator(const std::filesystem::path& output_directory,
                   const std::filesystem::path& ref_genome_filename,
-                  const ReadType read_type, const size_t& read_size,
-                  const std::normal_distribution<double>& insert_size_distribution,
-                  const size_t& max_insert_size,
+                  const ReadType read_type, const size_t read_size,
+                  const std::normal_distribution<double> insert_size_distribution,
+                  const size_t max_insert_size,
+                  const size_t num_of_PCR_cycles, const double PCR_efficiency,
+                  const double PCR_error_rate,
                   const Mode mode, const bool save_coverage,
                   const std::string& template_name_prefix, const int& seed):
         read_type(read_type), read_size{read_size},
@@ -2466,7 +2641,8 @@ private:
         write_SAM(false), save_coverage(save_coverage), random_generator(seed),
         output_directory(output_directory), ref_genome_filename(ref_genome_filename),
         num_of_reads(0), hamming_distance_threshold(30),
-        template_name_prefix(template_name_prefix)
+        template_name_prefix(template_name_prefix), PCR_cycles{num_of_PCR_cycles},
+        PCR_error_rate{PCR_error_rate}
     {
         namespace fs = std::filesystem;
 
@@ -2478,6 +2654,22 @@ private:
         if (!fs::is_regular_file(this->ref_genome_filename)) {
             throw Error<std::domain_error>("\"" + to_string(ref_genome_filename)
                                             + "\" is not a regular file.");
+        }
+
+        if (PCR_efficiency > 1 || PCR_efficiency < 0) {
+            throw Error<std::domain_error>("The PCR efficiency must be a value "
+                                           "in [0,1]");
+        }
+
+        PCR_efficiency_dist = std::bernoulli_distribution(PCR_efficiency);
+
+        if (PCR_error_rate >= 1 || PCR_error_rate < 0) {
+            throw Error<std::domain_error>("The PCR error rate must be a value "
+                                           "in [0,1)");
+        }
+
+        if (PCR_error_rate != 0) {
+            PCR_error_dist = std::geometric_distribution<size_t>(PCR_error_rate);
         }
 
         std::ifstream ref_stream(ref_genome_filename);
@@ -2561,7 +2753,7 @@ private:
 
     /**
      * @brief Get the default target regions for the wild-type genome of a forest
-     * 
+     *
      * @param forest is a phylogenetic forest
      * @return the default target regions for the wild-type genome of a forest
      */
@@ -2579,10 +2771,10 @@ private:
 
         return target_regions;
     }
-        
+
     /**
      * @brief Partition, and sort target regions
-     * 
+     *
      * This static method partitions target regions according to the region
      * chromosomes and sorts them according to their position in the chromosome.
      *
@@ -2632,7 +2824,10 @@ public:
      * - the random generator is default-constructed, i.e., it uses its
      *   default seed;
      * - the Hamming distance threshold for reads is 30;
-     * - the template name prefix is "r".
+     * - the template name prefix is "r";
+     * - the number of PCR cycles is set to 0;
+     * - the PCR efficiency is set to 1.0;
+     * - the PCR error rate is set to 0.0.
      *
      * @throw std::domain_error if the insert size distribution cannot be
      *      fitted. This cannot happen with the above parameters
@@ -2641,7 +2836,8 @@ public:
         read_type(ReadType::SINGLE_READ), read_size(150),
         insert_size_mean(650), insert_size_dist{}, write_SAM(false),
         save_coverage(false), random_generator(), output_directory(""), ref_genome_filename(""),
-        num_of_reads(0), hamming_distance_threshold(30), template_name_prefix("r")
+        num_of_reads(0), hamming_distance_threshold(30), template_name_prefix("r"),
+        PCR_cycles{0}, PCR_efficiency_dist{1.0}, PCR_error_rate{0.0}
     {
         constexpr double insert_size_stddev = 100;
         const double max_insert_size = insert_size_mean+3*insert_size_stddev;
@@ -2665,6 +2861,11 @@ public:
      * @param[in] output_directory is the output directory
      * @param[in] ref_genome_filename is reference genome filename
      * @param[in] read_size is the size of the output reads
+     * @param[in] num_of_PCR_cycles is the number of PCR cycles performed to amplify
+     *    the library after the fragmentation
+     * @param[in] PCR_efficiency is the probability that a fragment is duplicated
+     *    by PCR during a PCR cycle
+     * @param[in] PCR_error_rate is the PCR error rate
      * @param[in] mode is the SAM generator output mode
      * @param[in] save_coverage is a flag to enable/disable storage of coverage data
      * @param[in] template_name_prefix is the template name prefix
@@ -2672,11 +2873,16 @@ public:
      */
     ReadSimulator(const std::filesystem::path& output_directory,
                   const std::filesystem::path& ref_genome_filename,
-                  const size_t& read_size, const Mode mode=Mode::CREATE,
+                  const size_t& read_size,
+                  const size_t num_of_PCR_cycles = 0,
+                  const double PCR_efficiency = 1.0,
+                  const double PCR_error_rate = 0.0,
+                  const Mode mode=Mode::CREATE,
                   const bool& save_coverage=false,
                   const std::string& template_name_prefix="r", const int& seed=0):
         ReadSimulator(output_directory, ref_genome_filename, ReadType::SINGLE_READ, read_size,
-                      std::normal_distribution<double>(read_size, 0), read_size, mode,
+                      std::normal_distribution<double>(read_size, 0), read_size,
+                      num_of_PCR_cycles, PCR_efficiency, PCR_error_rate, mode,
                       save_coverage, template_name_prefix, seed)
     {}
 
@@ -2688,6 +2894,11 @@ public:
      * @param[in] read_size is the size of the output reads
      * @param[in] insert_size_distribution is the insert size distribution
      * @param[in] max_insert_size is the maximum insert size
+     * @param[in] num_of_PCR_cycles is the number of PCR cycles performed to amplify
+     *    the library after the fragmentation
+     * @param[in] PCR_efficiency is the probability that a fragment is duplicated
+     *    by PCR during a PCR cycle
+     * @param[in] PCR_error_rate is the PCR error rate
      * @param[in] mode is the SAM generator output mode
      * @param[in] save_coverage is a flag to enable/disable storage of coverage data
      * @param[in] template_name_prefix is the template name prefix
@@ -2698,10 +2909,14 @@ public:
                   const size_t& read_size,
                   const std::normal_distribution<double>& insert_size_distribution,
                   const size_t& max_insert_size,
+                  const size_t num_of_PCR_cycles = 0,
+                  const double PCR_efficiency = 1.0,
+                  const double PCR_error_rate = 0.0,
                   const Mode mode=Mode::CREATE, const bool& save_coverage=false,
                   const std::string& template_name_prefix="r", const int& seed=0):
         ReadSimulator{output_directory, ref_genome_filename, ReadType::PAIRED_READ,
                       read_size, insert_size_distribution, max_insert_size,
+                      num_of_PCR_cycles, PCR_efficiency, PCR_error_rate,
                       mode, save_coverage, template_name_prefix, seed}
     {}
 
@@ -2836,7 +3051,7 @@ public:
         const auto target_regions = get_default_target_regions(forest);
 
         return this->operator()(sequencer, forest, target_regions, chromosome_ids, coverage,
-                                produce_normal_sample, purity, with_pre_neoplastic, 
+                                produce_normal_sample, purity, with_pre_neoplastic,
                                 with_germinal, base_name, missed_SID_statistics,
                                 germinal_statistics, progress_bar_stream, quiet);
     }
@@ -3221,8 +3436,8 @@ public:
 
     /**
      * @brief Get the output directory
-     * 
-     * @return a constant reference to the output directory path 
+     *
+     * @return a constant reference to the output directory path
      */
     inline const std::filesystem::path& get_output_directory() const
     {
@@ -3231,7 +3446,7 @@ public:
 
     /**
      * @brief Get the insert size distribution
-     * 
+     *
      * @return a constant reference to the insert size distribution
      */
     inline const CLONES::truncated_normal_distribution<double>&

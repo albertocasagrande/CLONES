@@ -2,8 +2,8 @@
  * @file mutations_sim.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Main file for the CLONES mutations simulator
- * @version 1.16
- * @date 2026-11-23
+ * @version 1.17
+ * @date 2026-12-03
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -85,6 +85,9 @@ class MutationsSimulator : public BasicExecutable
     double insert_size_stddev;
     size_t max_insert_size;
     double sequencer_error_rate;
+    size_t PCR_cycles;
+    double PCR_efficiency;
+    double PCR_error_rate;
     std::string SIDs_csv_filename;
     std::string CNAs_csv_filename;
     std::string pre_neoplastic_SNV_signature_name;
@@ -559,11 +562,13 @@ class MutationsSimulator : public BasicExecutable
             std::normal_distribution<double> insert_size_dist(insert_size_mean,
                                                               insert_size_stddev);
             return ReadSimulator<>(seq_output_directory, ref_genome_filename, read_size,
-                                   insert_size_dist, max_insert_size,
+                                   insert_size_dist, max_insert_size, PCR_cycles,
+                                   PCR_efficiency, PCR_error_rate,
                                    read_simulator_output_mode, true, "r", seed);
         }
 
         return ReadSimulator<>(seq_output_directory, ref_genome_filename, read_size,
+                               PCR_cycles, PCR_efficiency, PCR_error_rate,
                                read_simulator_output_mode, true, "r", seed);
     }
 
@@ -832,7 +837,8 @@ public:
                                   {"generic", "Generic options"}}),
         paired_read(false),
         insert_size_mean(0), insert_size_stddev(0), max_insert_size(0),
-        sequencer_error_rate(0), SIDs_csv_filename(""),
+        sequencer_error_rate(0), PCR_cycles{0}, PCR_efficiency{1.0},
+        PCR_error_rate{0.0}, SIDs_csv_filename(""),
         CNAs_csv_filename(""), epigenetic_FACS(false)
     {
         namespace po = boost::program_options;
@@ -872,6 +878,12 @@ public:
              "insert size standard deviation")
             ("max-insert-size,m", po::value<size_t>(&max_insert_size)->default_value(std::numeric_limits<size_t>::max()),
              "maximum insert size")
+            ("PCR-cycles,P", po::value<size_t>(&PCR_cycles)->default_value(0),
+             "number of PCR cycles")
+            ("PCR-efficiency,E", po::value<double>(&PCR_efficiency)->default_value(1.0),
+             "PCR efficiency in duplicating fragment")
+            ("PCR-error-rate,R", po::value<double>(&PCR_error_rate)->default_value(0.0),
+             "PCR error rate")
             ("sequencer-error-rate,e", po::value<double>(&sequencer_error_rate),
              "sequencer error rate per base")
             ("write-SAM,w", "write the simulated read SAM files")
