@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.4
- * @date 2026-12-02
+ * @version 1.5
+ * @date 2026-12-03
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -41,6 +41,8 @@
 #include <random>
 #include <algorithm>
 #include <set>
+#include <tuple>
+#include <cmath>
 
 #include <boost/test/unit_test.hpp>
 
@@ -143,6 +145,9 @@ struct ReadSimulatorFixture
     TemporaryDirectory tmp_dir;     //!< The directory of the simulation data
     std::filesystem::path reference;    //!< The reference genome FASTA file
     CLONES::Mutations::PhylogeneticForest forest;   //!< The phylogenetic forest
+
+    //! The reference chromosome sequences
+    std::map<CLONES::Mutations::ChromosomeId, std::string> reference_sequences;
     size_t num_of_cells;            //!< The number of sampled cells
 
     //! The chromosome sizes
@@ -163,10 +168,14 @@ struct ReadSimulatorFixture
      *
      * @param path is the path of the FASTA file
      * @param chr_sizes is the map associating chromosome names and sizes
+     * @return the map associating chromosome identifiers and sequences
      */
-    static void write_reference(const std::filesystem::path& path,
-                                const std::map<std::string, size_t>& chr_sizes)
+    static std::map<CLONES::Mutations::ChromosomeId, std::string>
+    write_reference(const std::filesystem::path& path,
+                    const std::map<std::string, size_t>& chr_sizes)
     {
+        std::map<CLONES::Mutations::ChromosomeId, std::string> sequences;
+
         const size_t line_size = 60;
 
         // the output of `std::mt19937_64` is defined by the standard, while
@@ -175,16 +184,21 @@ struct ReadSimulatorFixture
 
         std::ofstream FASTA_stream(path);
         for (const auto& [name, size] : chr_sizes) {
+            auto& sequence = sequences[CLONES::Mutations::GenomicPosition::stochr(name)];
+
             FASTA_stream << ">" << name << " dna:chromosome chromosome:GRCh38:"
                          << name << ":1:" << size << ":1 REF";
             for (size_t i=0; i<size; ++i) {
                 if (i % line_size == 0) {
                     FASTA_stream << std::endl;
                 }
-                FASTA_stream << "ACGT"[generator() % 4];
+                sequence.push_back("ACGT"[generator() % 4]);
+                FASTA_stream << sequence.back();
             }
             FASTA_stream << std::endl;
         }
+
+        return sequences;
     }
 
     ReadSimulatorFixture():
@@ -195,7 +209,8 @@ struct ReadSimulatorFixture
         using namespace CLONES::Mutants::Evolutions;
         using namespace CLONES::Mutations;
 
-        write_reference(reference, {{"1", chr_sizes[0]}, {"2", chr_sizes[1]}});
+        reference_sequences = write_reference(reference, {{"1", chr_sizes[0]},
+                                                          {"2", chr_sizes[1]}});
 
         TissueSimulation simulation(tmp_dir.path() / "tissue", 0);
 
@@ -339,22 +354,66 @@ struct ReadSimulatorFixture
     }
 
     /**
+     * @brief Get a read simulator that amplifies the library by PCR and writes SAM files
+     *
+     * @param name is the name of the output subdirectory
+     * @param num_of_PCR_cycles is the number of PCR cycles
+     * @param PCR_efficiency is the probability that a fragment is duplicated
+     *    during a PCR cycle
+     * @param PCR_error_rate is the PCR error rate
+     * @return a single-read simulator writing its SAM files in `name`
+     */
+    CLONES::Mutations::SequencingSimulations::ReadSimulator<>
+    get_simulator(const std::string& name, const size_t num_of_PCR_cycles,
+                  const double PCR_efficiency, const double PCR_error_rate) const
+    {
+        using namespace CLONES::Mutations::SequencingSimulations;
+
+        ReadSimulator<> simulator(tmp_dir.path() / name, reference, read_size,
+                                  num_of_PCR_cycles, PCR_efficiency, PCR_error_rate);
+
+        simulator.enable_SAM_writing(true);
+
+        return simulator;
+    }
+
+    /**
      * @brief A read in a SAM file
      */
     struct SAMRead
     {
+        std::string template_name;                  //!< The template name, i.e., QNAME
         CLONES::Mutations::ChromosomeId chr_id;     //!< The chromosome identifier
         CLONES::Mutations::ChrPosition begin;       //!< The first aligned position
         CLONES::Mutations::ChrPosition end;         //!< The last aligned position
+        std::string CIGAR;                          //!< The CIGAR string
+        std::string sequence;                       //!< The read sequence
+        size_t Hamming_distance;                    //!< The value of the NM tag
+
+        /**
+         * @brief Compare two reads
+         *
+         * @param other is the read to be compared with this one
+         * @return `true` if and only if this read precedes `other` in the
+         *    lexicographic order of chromosome, position, and sequence
+         */
+        bool operator<(const SAMRead& other) const
+        {
+            return std::tie(chr_id, begin, sequence)
+                        < std::tie(other.chr_id, other.begin, other.sequence);
+        }
     };
 
     /**
      * @brief Read all the reads in the SAM files of a directory
      *
      * @param name is the name of the output subdirectory
+     * @param match_reference is a flag requiring the reads to match the
+     *    reference
      * @return the reads in the SAM files of `name`
      */
-    std::vector<SAMRead> get_reads(const std::string& name) const
+    std::vector<SAMRead> get_reads(const std::string& name,
+                                   const bool match_reference=true) const
     {
         using namespace CLONES::Mutations;
 
@@ -378,11 +437,25 @@ struct ReadSimulatorFixture
                 line_stream >> qname >> flag >> rname >> pos >> mapq >> cigar
                             >> rnext >> pnext >> tlen >> seq;
 
-                // the forest has no SIDs: the reads match the reference
-                BOOST_REQUIRE_EQUAL(cigar, std::to_string(seq.size()) + "M");
+                // the tags follow the quality string
+                std::string qual, tag;
+                size_t NM{0};
+                line_stream >> qual;
+                while (line_stream >> tag) {
+                    if (tag.starts_with("NM:i:")) {
+                        NM = std::stoul(tag.substr(5));
+                    }
+                }
 
-                reads.push_back({GenomicPosition::stochr(rname), pos,
-                                 static_cast<ChrPosition>(pos + seq.size() - 1)});
+                // the forest has no SIDs: without sequencing and PCR errors,
+                // the reads match the reference
+                if (match_reference) {
+                    BOOST_REQUIRE_EQUAL(cigar, std::to_string(seq.size()) + "M");
+                }
+
+                reads.push_back({qname, GenomicPosition::stochr(rname), pos,
+                                 static_cast<ChrPosition>(pos + seq.size() - 1),
+                                 cigar, seq, NM});
             }
         }
 
@@ -565,6 +638,314 @@ BOOST_AUTO_TEST_CASE(templates_bounded_by_sample_DNA)
 
     BOOST_CHECK_GT(total_read_size, 0);
     BOOST_CHECK_LE(total_read_size, get_sample_DNA({chr2_target}));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+/**
+ * @brief A fixture to test PCR amplification
+ *
+ * The tests sequence the region [50,350] of chromosome 2 at one fifth of
+ * the maximum coverage that the sample supports without PCR amplification.
+ * The forest has no SIDs and the sequencer adds no errors, so the read
+ * mismatches are PCR errors.
+ */
+struct PCRFixture : public ReadSimulatorFixture
+{
+    const CLONES::Mutations::GenomicRegion target;   //!< The target region
+    const double coverage;                          //!< The aimed coverage
+
+    PCRFixture():
+        ReadSimulatorFixture(), target{2, 50, 350},
+        coverage{get_max_coverage({target})/5}
+    {}
+
+    /**
+     * @brief Sequence the target region
+     *
+     * @param simulator is the read simulator
+     * @param name is the name of the simulator output subdirectory
+     * @return the reads in the SAM files of `name`
+     */
+    std::vector<SAMRead>
+    sequence(CLONES::Mutations::SequencingSimulations::ReadSimulator<>& simulator,
+             const std::string& name) const
+    {
+        std::ostringstream progress_stream;
+
+        BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {target}, {2}, coverage,
+                                         false, 1.0, true, true, "chr_", false, false,
+                                         progress_stream, true));
+
+        return get_reads(name, false);
+    }
+
+    /**
+     * @brief Sequence the target region without PCR amplification
+     *
+     * @param name is the name of the simulator output subdirectory
+     * @return the reads in the SAM files of `name`
+     */
+    std::vector<SAMRead> sequence(const std::string& name) const
+    {
+        auto simulator = get_simulator(name);
+
+        return sequence(simulator, name);
+    }
+
+    /**
+     * @brief Sequence the target region after PCR amplification
+     *
+     * @param name is the name of the simulator output subdirectory
+     * @param num_of_PCR_cycles is the number of PCR cycles
+     * @param PCR_efficiency is the PCR efficiency
+     * @param PCR_error_rate is the PCR error rate
+     * @return the reads in the SAM files of `name`
+     */
+    std::vector<SAMRead> sequence(const std::string& name, const size_t num_of_PCR_cycles,
+                                  const double PCR_efficiency, const double PCR_error_rate) const
+    {
+        auto simulator = get_simulator(name, num_of_PCR_cycles, PCR_efficiency,
+                                       PCR_error_rate);
+
+        return sequence(simulator, name);
+    }
+
+    /**
+     * @brief Count the reads beginning in each position
+     *
+     * Without errors in the sequencer, the PCR copies of a single-read
+     * template begin in the same position of the template.
+     *
+     * @param reads are the reads
+     * @return the map associating every position to the number of reads
+     *    beginning in it
+     */
+    static std::map<std::pair<CLONES::Mutations::ChromosomeId,
+                              CLONES::Mutations::ChrPosition>, size_t>
+    count_by_position(const std::vector<SAMRead>& reads)
+    {
+        std::map<std::pair<CLONES::Mutations::ChromosomeId,
+                           CLONES::Mutations::ChrPosition>, size_t> counts;
+        for (const auto& read : reads) {
+            ++counts[{read.chr_id, read.begin}];
+        }
+
+        return counts;
+    }
+
+    /**
+     * @brief Check that a number of templates is close to the expected one
+     *
+     * The PCR random draws change the template placement, and the templates
+     * that do not fit in the genome fragments are dropped. Hence, the number
+     * of templates slightly changes when PCR is enabled.
+     *
+     * @param num_of_templates is the number of templates
+     * @param expected is the number of templates without PCR
+     */
+    static void check_num_of_templates(const double num_of_templates, const size_t expected)
+    {
+        BOOST_CHECK_SMALL(num_of_templates - expected, 0.01 * expected);
+    }
+
+    /**
+     * @brief Count the mismatches of a read and check that they are PCR errors
+     *
+     * PCR switch errors are transitions, i.e., A<->G and C<->T. This
+     * method also checks that the read NM tag reports the mismatches.
+     *
+     * @param read is the read
+     * @return the number of read bases that differ from the reference
+     */
+    size_t count_PCR_errors(const SAMRead& read) const
+    {
+        const auto& chr_sequence = reference_sequences.at(read.chr_id);
+
+        size_t mismatches{0};
+        for (size_t i=0; i<read.sequence.size(); ++i) {
+            const char ref_base = chr_sequence[read.begin-1+i];
+            const char base = read.sequence[i];
+
+            if (base != ref_base) {
+                ++mismatches;
+
+                const std::set<std::pair<char, char>> transitions{{'A', 'G'}, {'G', 'A'},
+                                                                  {'C', 'T'}, {'T', 'C'}};
+                BOOST_TEST_CONTEXT("read on chr " << static_cast<int>(read.chr_id)
+                                   << " [" << read.begin << "," << read.end << "], base "
+                                   << i << ": " << ref_base << "->" << base) {
+                    BOOST_CHECK(transitions.contains({ref_base, base}));
+                }
+            }
+        }
+
+        BOOST_CHECK_EQUAL(read.Hamming_distance, mismatches);
+
+        return mismatches;
+    }
+};
+
+BOOST_FIXTURE_TEST_SUITE(PCR, PCRFixture)
+
+BOOST_AUTO_TEST_CASE(no_PCR_cycles)
+{
+    // without PCR cycles, the PCR efficiency and error rate are irrelevant
+    auto reads = sequence("no_PCR");
+    auto zero_cycle_reads = sequence("zero_cycles", 0, 0.3, 0.2);
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    std::sort(reads.begin(), reads.end());
+    std::sort(zero_cycle_reads.begin(), zero_cycle_reads.end());
+
+    BOOST_REQUIRE_EQUAL(zero_cycle_reads.size(), reads.size());
+    for (size_t i=0; i<reads.size(); ++i) {
+        BOOST_CHECK(!(reads[i] < zero_cycle_reads[i]) && !(zero_cycle_reads[i] < reads[i]));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(full_efficiency)
+{
+    const size_t num_of_templates = sequence("no_PCR").size();
+
+    // every PCR cycle duplicates every fragment
+    for (size_t num_of_cycles=1; num_of_cycles<=3; ++num_of_cycles) {
+        const std::string name = "full_" + std::to_string(num_of_cycles);
+        const size_t num_of_copies = size_t{1} << num_of_cycles;
+
+        BOOST_TEST_CONTEXT(num_of_cycles << " PCR cycles") {
+            const auto reads = sequence(name, num_of_cycles, 1.0, 0.01);
+
+            // every template contributes `num_of_copies` reads to its position
+            for (const auto& [position, count] : count_by_position(reads)) {
+                BOOST_CHECK_EQUAL(count % num_of_copies, 0);
+            }
+
+            BOOST_CHECK_EQUAL(reads.size() % num_of_copies, 0);
+            check_num_of_templates(static_cast<double>(reads.size()) / num_of_copies,
+                                   num_of_templates);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(null_efficiency)
+{
+    const size_t num_of_templates = sequence("no_PCR").size();
+
+    // no fragment is duplicated, so the reads contain no PCR errors
+    const auto reads = sequence("null_efficiency", 3, 0.0, 0.5);
+
+    check_num_of_templates(reads.size(), num_of_templates);
+    for (const auto& read : reads) {
+        BOOST_CHECK_EQUAL(count_PCR_errors(read), 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(partial_efficiency)
+{
+    const size_t num_of_templates = sequence("no_PCR").size();
+
+    const size_t num_of_cycles = 3;
+    const double efficiency = 0.5;
+
+    const auto reads = sequence("partial_efficiency", num_of_cycles, efficiency, 0.01);
+
+    // the copies of a fragment evolve as a Galton-Watson process whose
+    // offspring is 1 plus a Bernoulli variable of parameter `efficiency`
+    const double mean = 1 + efficiency;
+    const double variance = efficiency * (1 - efficiency);
+    const double copies_mean = std::pow(mean, num_of_cycles);
+    const double copies_variance = variance * std::pow(mean, num_of_cycles-1)
+                                    * (copies_mean - 1) / (mean - 1);
+
+    // the number of reads is within 5 standard deviations from its mean:
+    // the tolerance also covers the small change in the number of templates
+    BOOST_CHECK_SMALL(reads.size() - num_of_templates * copies_mean,
+                      5 * std::sqrt(num_of_templates * copies_variance));
+}
+
+BOOST_AUTO_TEST_CASE(PCR_errors)
+{
+    const double error_rate = 0.05;
+
+    // a single cycle duplicates every fragment once
+    const auto reads = sequence("PCR_errors", 1, 1.0, error_rate);
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+    BOOST_REQUIRE_EQUAL(reads.size() % 2, 0);
+
+    for (const auto& [position, count] : count_by_position(reads)) {
+        BOOST_CHECK_EQUAL(count % 2, 0);
+    }
+
+    size_t num_of_errors{0}, error_free_reads{0};
+    for (const auto& read : reads) {
+        const size_t read_errors = count_PCR_errors(read);
+
+        num_of_errors += read_errors;
+        if (read_errors == 0) {
+            ++error_free_reads;
+        }
+    }
+
+    // the original fragments, i.e., half of the reads, contain no PCR errors
+    BOOST_CHECK_GE(error_free_reads, reads.size()/2);
+
+    // every base of the copies is altered with probability `error_rate`:
+    // the number of errors is within 5 standard deviations from its mean
+    const double num_of_copied_bases = (reads.size()/2) * read_size;
+    BOOST_CHECK_SMALL(num_of_errors - num_of_copied_bases * error_rate,
+                      5 * std::sqrt(num_of_copied_bases * error_rate * (1 - error_rate)));
+}
+
+BOOST_AUTO_TEST_CASE(null_error_rate)
+{
+    // the fragments are duplicated without errors
+    const auto reads = sequence("null_error_rate", 2, 1.0, 0.0);
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+    for (const auto& [position, count] : count_by_position(reads)) {
+        BOOST_CHECK_EQUAL(count % 4, 0);
+    }
+    for (const auto& read : reads) {
+        BOOST_CHECK_EQUAL(count_PCR_errors(read), 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(distinct_template_names)
+{
+    // every PCR copy is a distinct template
+    const auto reads = sequence("template_names", 2, 0.7, 0.01);
+
+    std::set<std::string> template_names;
+    for (const auto& read : reads) {
+        BOOST_CHECK(template_names.insert(read.template_name).second);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(invalid_PCR_parameters)
+{
+    using namespace CLONES::Mutations::SequencingSimulations;
+
+    // the output directory may exist: only invalid PCR parameters can make
+    // the construction fail
+    auto build = [this](const double PCR_efficiency, const double PCR_error_rate) {
+        return ReadSimulator<>(tmp_dir.path() / "invalid_PCR", reference, read_size, 1,
+                               PCR_efficiency, PCR_error_rate,
+                               ReadSimulator<>::Mode::OVERWRITE);
+    };
+
+    // the PCR efficiency must be in [0,1]
+    BOOST_CHECK_THROW(build(-0.1, 0.01), std::domain_error);
+    BOOST_CHECK_THROW(build(1.1, 0.01), std::domain_error);
+    BOOST_CHECK_NO_THROW(build(0.0, 0.01));
+    BOOST_CHECK_NO_THROW(build(1.0, 0.01));
+
+    // the PCR error rate must be in [0,1)
+    BOOST_CHECK_THROW(build(0.5, -0.1), std::domain_error);
+    BOOST_CHECK_THROW(build(0.5, 1.0), std::domain_error);
+    BOOST_CHECK_NO_THROW(build(0.5, 0.0));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
