@@ -2,8 +2,8 @@
  * @file distributions.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines functions about probability distributions
- * @version 1.4
- * @date 2026-11-23
+ * @version 1.5
+ * @date 2026-12-04
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -40,6 +40,7 @@
 #include <numbers>
 #include <limits>
 #include <type_traits>
+#include <concepts>
 
 #include "utils.hpp"
 
@@ -48,7 +49,23 @@
 namespace CLONES
 {
 
+/**
+ * @brief The concept of a distribution over the integer
+ * 
+ * @tparam TESTED_TYPE is the tested type 
+ * @tparam RANDOM_GENERATOR is the random generator type 
+ */
+template <typename TESTED_TYPE, typename RANDOM_GENERATOR = std::mt19937>
+concept IntDistribution =
+    std::uniform_random_bit_generator<std::remove_reference_t<RANDOM_GENERATOR>> &&
+    requires(TESTED_TYPE obj, const TESTED_TYPE c_obj, RANDOM_GENERATOR& random_generator) {
+        typename TESTED_TYPE::result_type;
+        requires std::same_as<typename TESTED_TYPE::result_type, int>;
 
+        { c_obj.min() } -> std::convertible_to<int>;
+        { c_obj.max() } -> std::convertible_to<int>;
+        { obj(random_generator) } -> std::same_as<int>;
+    };
 
 /**
  * @brief Probability density function (PDF) of the standard normal distribution.
