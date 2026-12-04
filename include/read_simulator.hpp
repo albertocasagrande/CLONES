@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.46
- * @date 2026-12-03
+ * @version 1.47
+ * @date 2026-12-04
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -1808,13 +1808,14 @@ private:
      * @param[in] germline_fragment is a pointer to the germinal the allele fragment.
      *          No germinal mutation is considered when it is set to `nullptr`
      * @param[in] fragment is the allele fragment for which reads must be generated
+     * @param[in] pos is the position from which the reads can be produced
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     void generate_fragment_reads(SEQUENCER& sequencer,
                                  ReadTissueSimulationData& sample_simulation_data,
                                  ChrSampleStatistics& chr_statistics,
@@ -1823,13 +1824,18 @@ private:
                                  const CLONES::Mutants::CellId& cell_id,
                                  const AlleleFragment* germline_fragment,
                                  const AlleleFragment& fragment,
+                                 ChrPosition& pos,
                                  const size_t& total_steps, size_t& steps,
                                  CLONES::UI::ProgressBar& progress_bar, std::ostream* SAM_stream)
     {
-        if (fragment.size() >= get_fragment_size_threshold()
+        pos = std::max(fragment.begin(), pos);
+        const size_t available_in_frag = (pos <= fragment.end() ? fragment.end() + 1 - pos : 0);
+
+        if (fragment.size() >= get_fragment_size_threshold() && available_in_frag > 0
                 && sample_simulation_data.missing_templates > 0) {
-            const double hit_probability = static_cast<double>(fragment.size())/
-                                        sample_simulation_data.non_covered_allelic_size;
+            const double hit_probability = 
+                (available_in_frag >= sample_simulation_data.non_covered_allelic_size?
+                 1.0:static_cast<double>(available_in_frag)/sample_simulation_data.non_covered_allelic_size);
             std::binomial_distribution<size_t> b_dist(sample_simulation_data.missing_templates,
                                                       hit_probability);
 
@@ -1846,7 +1852,6 @@ private:
 
             const auto& somatic_mutations = fragment.get_mutations();
 
-            size_t pos{fragment.begin()};
             for (size_t i=0; i<num_of_inserts && pos <= fragment.end(); ++i) {
                 pos += sample_gap_to_next_insert(fragment, pos, num_of_inserts-i);
 
@@ -1881,7 +1886,13 @@ private:
             }
         }
 
-        sample_simulation_data.non_covered_allelic_size -= fragment.size();
+        // this if condition is due to the fact that the fragment size may
+        // change according to the target region border fluctuations
+        if (available_in_frag < sample_simulation_data.non_covered_allelic_size) {
+            sample_simulation_data.non_covered_allelic_size -= available_in_frag;
+        } else {
+            sample_simulation_data.non_covered_allelic_size = 0;
+        }
         steps += fragment.size();
     }
 
@@ -1889,6 +1900,7 @@ private:
      * @brief Generate simulated reads on a cell chromosome and write their SAM alignments
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in,out] sample_simulation_data is the read simulation data of the sample
      * @param[in,out] chr_statistics are the chromosome statistics of the tissue sample
@@ -1905,21 +1917,21 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
-    void
-    generate_chromosome_reads(SEQUENCER& sequencer,
-                              ReadTissueSimulationData& sample_simulation_data,
-                              ChrSampleStatistics& chr_statistics,
-                              const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
-                              const std::string& sample_name,
-                              const Mutants::CellId& cell_id,
-                              const ChromosomeMutations* germline_chr_mut,
-                              const ChromosomeMutations& chr_mutations,
-                              const std::vector<GenomicRegion>& chr_target_regions,
-                              const size_t& total_steps, size_t& steps,
-                              CLONES::UI::ProgressBar& progress_bar,
-                              std::ostream* SAM_stream)
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    void generate_chromosome_reads(SEQUENCER& sequencer,
+                                   ReadTissueSimulationData& sample_simulation_data,
+                                   ChrSampleStatistics& chr_statistics,
+                                   const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
+                                   const std::string& sample_name,
+                                   const Mutants::CellId& cell_id,
+                                   const ChromosomeMutations* germline_chr_mut,
+                                   const ChromosomeMutations& chr_mutations,
+                                   const std::vector<GenomicRegion>& chr_target_regions,
+                                   BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
+                                   const size_t& total_steps, size_t& steps,
+                                   CLONES::UI::ProgressBar& progress_bar,
+                                   std::ostream* SAM_stream)
     {
         Allele const* germline_allele{nullptr};
 
@@ -1932,6 +1944,7 @@ private:
                 germline_allele = &(germline_chr_mut->get_allele(germline_allele_id));
             }
 
+            ChrPosition pos{0};
             auto target_it = chr_target_regions.begin();
             for (const auto& [position, fragment] : allele.get_fragments()) {
 
@@ -1945,9 +1958,15 @@ private:
                 while (target_it != chr_target_regions.end()
                         && target_it->overlaps(fragment)) {
 
+                    // expand the target
+                    const auto exp_target = target_it->get_expanded(
+                        -target_border_fluct_dist(random_generator),
+                        target_border_fluct_dist(random_generator)
+                    );
+
                     // the target region may extend beyond the fragment: only
                     // their intersection must be sequenced
-                    const auto region = intersect(*target_it, fragment);
+                    const auto region = intersect(exp_target, fragment);
 
                     AlleleFragment const* g_frag_ptr{nullptr};
                     if (germline_allele != nullptr) {
@@ -1968,8 +1987,8 @@ private:
 
                     generate_fragment_reads(sequencer, sample_simulation_data, chr_statistics,
                                             chr_data, sample_name, cell_id, g_frag_ptr,
-                                            frag_in_target, total_steps, steps, progress_bar,
-                                            SAM_stream);
+                                            frag_in_target, pos, total_steps, steps,
+                                            progress_bar, SAM_stream);
 
                     ++target_it;
                 }
@@ -1991,6 +2010,7 @@ private:
      * corresponding SAM alignments in a stream.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in,out] sample_simulation_data is the read simulation data of the sample
      * @param[in] chr_statistics are the chromosome statistics of the tissue sample
@@ -2007,8 +2027,8 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics&
     generate_chr_tumour_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                               ChrSampleStatistics& chr_statistics,
@@ -2017,6 +2037,7 @@ private:
                               const PhylogeneticForest& sample_forest,
                               const ChromosomeMutations* germline_chr_mut,
                               const std::vector<GenomicRegion>& chr_target_regions,
+                              BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                               const size_t& total_steps,
                               size_t& steps, CLONES::UI::ProgressBar& progress_bar,
                               std::ostream* SAM_stream=nullptr)
@@ -2027,7 +2048,8 @@ private:
             generate_chromosome_reads(sequencer, sample_simulation_data, chr_statistics,
                                       chr_data, sample_target.sample_name, cell_id,
                                       germline_chr_mut, chr_mutations, chr_target_regions,
-                                      total_steps, steps, progress_bar, SAM_stream);
+                                      target_border_fluct_dist, total_steps, steps,
+                                      progress_bar, SAM_stream);
         }
 
         return chr_statistics;
@@ -2042,6 +2064,7 @@ private:
      * corresponding SAM alignments in a stream.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in,out] sample_simulation_data is the read simulation data of the sample
      * @param[in] chr_statistics are the chromosome statistics of the tissue sample
@@ -2052,14 +2075,15 @@ private:
      * @param[in] germline_chr_mut is a pointer to the germinal chromosome mutations of the
      *          considered cell. No germinal mutation is considered when it is set to `nullptr`
      * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics&
     generate_chr_wild_type_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                                  ChrSampleStatistics& chr_statistics,
@@ -2068,6 +2092,7 @@ private:
                                  const std::map<Mutants::CellId, CellGenomeMutations>& wild_type_genomes,
                                  const ChromosomeMutations* germline_chr_mut,
                                  const std::vector<GenomicRegion>& chr_target_regions,
+                                 BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                                  const size_t& total_steps,
                                  size_t& steps, CLONES::UI::ProgressBar& progress_bar,
                                  std::ostream* SAM_stream=nullptr)
@@ -2081,7 +2106,8 @@ private:
                 generate_chromosome_reads(sequencer, sample_simulation_data, chr_statistics,
                                           chr_data, sample_target.sample_name, cell_id,
                                           germline_chr_mut, chr_mutations, chr_target_regions,
-                                          total_steps, steps, progress_bar, SAM_stream);
+                                          target_border_fluct_dist, total_steps, steps,
+                                          progress_bar, SAM_stream);
             }
         }
 
@@ -2096,6 +2122,7 @@ private:
      * and write the corresponding SAM alignments in a stream.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in,out] sample_simulation_data is the read simulation data of the sample
      * @param[in] chr_statistics are the chromosome statistics of the tissue sample
@@ -2105,14 +2132,15 @@ private:
      * @param[in] wild_type_genomes are the wild type genomes
      * @param[in] with_germinal_mutations is a Boolean flag to enable/disable germinal mutations
      * @param[in] chr_target_regions are the regions in the chromosome targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics
     generate_chromosome_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                               ChrSampleStatistics chr_statistics,
@@ -2122,6 +2150,7 @@ private:
                               const std::map<Mutants::CellId, CellGenomeMutations>& wild_type_genomes,
                               const bool& with_germinal_mutations,
                               const std::vector<GenomicRegion>& chr_target_regions,
+                              BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                               const size_t& total_steps,
                               size_t& steps, CLONES::UI::ProgressBar& progress_bar,
                               std::ostream* SAM_stream=nullptr)
@@ -2137,13 +2166,14 @@ private:
             const auto sample_forest = forest.get_subforest_for({sample_target.sample_name});
             generate_chr_tumour_reads(sequencer, sample_simulation_data, chr_statistics,
                                       chr_data, sample_target, sample_forest, germline_chr_mut,
-                                      chr_target_regions, total_steps, steps, progress_bar,
-                                      SAM_stream);
+                                      chr_target_regions, target_border_fluct_dist,
+                                      total_steps, steps, progress_bar, SAM_stream);
         }
 
         generate_chr_wild_type_reads(sequencer, sample_simulation_data, chr_statistics,
                                      chr_data, sample_target, wild_type_genomes,
-                                     germline_chr_mut, chr_target_regions, total_steps, steps,
+                                     germline_chr_mut, chr_target_regions,
+                                     target_border_fluct_dist, total_steps, steps,
                                      progress_bar, SAM_stream);
 
         return chr_statistics;
@@ -2157,12 +2187,14 @@ private:
      * and write the corresponding SAM alignments in a stream.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in, out] statistics are the sample statistics that will be updated with the chromosome read data
      * @param[in,out] simulation_data is a list of simulated data corresponding to `mutations_list` elements
      * @param[in] chr_data is the data about the chromosome from which the simulated read come from
      * @param[in] seq_targets are the sequencing targets
      * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics about SIDs that
@@ -2171,13 +2203,14 @@ private:
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     void generate_chromosome_reads(SEQUENCER& sequencer, SampleSetStatistics& statistics,
                                    std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData>& simulation_data,
                                    const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
                                    const SequencingTargets& seq_targets,
                                    const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
+                                   BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                                    const size_t& total_steps, size_t& steps,
                                    const bool& missed_SID_statistics, const bool& germinal_statistics,
                                    CLONES::UI::ProgressBar& progress_bar,
@@ -2202,8 +2235,8 @@ private:
                                                            seq_targets.forest(),
                                                            seq_targets.wild_type_genomes(),
                                                            seq_targets.with_germinal(),
-                                                           chr_target_regions, total_steps, steps,
-                                                           progress_bar, SAM_stream);
+                                                           chr_target_regions, target_border_fluct_dist,
+                                                           total_steps, steps, progress_bar, SAM_stream);
 
                 statistics.add_chr_statistics(sample_target.sample_name, std::move(chr_stats),
                                               save_coverage);
@@ -2265,23 +2298,27 @@ private:
      * according to a set of target regions. This method also supports
      * sequencing partition by chromosome.
      *
-     * @param sample_data is the structure storing the quantity of DNA
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
+     * @param[in] sample_data is the structure storing the quantity of DNA
      *    to be sequenced according to `target_regions` and `chromosome_ids`
-     * @param non_relevant_in_sample is the structure storing the quantity
+     * @param[in] non_relevant_in_sample is the structure storing the quantity
      *    of DNA in `target_regions` that will not be sequenced by the current
      *    task because it chromosome in not contained by `chromosome_ids`
-     * @param cell_mutations is the cell mutations whose DNA has
+     * @param[in] cell_mutations is the cell mutations whose DNA has
      *    to be sequenced
-     * @param target_regions is a structure storing the regions targeted by
+     * @param[in] target_regions is a structure storing the regions targeted by
      *    the sequencing process. It is a map from the chromosome identifiers
      *    to sorted vectors of target regions in the corresponding chromosome
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param chromosome_ids is the chromosome identifiers whose sequencing
      *    is performed by the current task.
      */
+    template<IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
     void record_allelic_size_in_targets(ReadTissueSimulationData& sample_data,
                                         size_t& non_relevant_in_sample,
                                         const GenomeMutations& cell_mutations,
                                         const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
+                                        BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                                         const std::set<ChromosomeId>& chromosome_ids)
     {
         for (const auto& [chr_id, chr_mutations]: cell_mutations.get_chromosomes()) {
@@ -2293,6 +2330,7 @@ private:
                 size_t in_targets{0};
                 for (const auto& [allele_id, allele_mutations]: chr_mutations.get_alleles()) {
 
+                    ChrPosition pos{0};
                     auto target_it = chr_target_regions.begin();
                     for (const auto& [frag_pos, fragment]: allele_mutations.get_fragments()) {
 
@@ -2306,11 +2344,27 @@ private:
                         while (target_it != chr_target_regions.end()
                                 && target_it->overlaps(fragment)) {
 
-                            // evaluate the overlap between the fragment and the region
-                            const auto targeted_region = intersect(*target_it, fragment);
+                            // we expand here the target to account for target changes.
+                            // Notice that the target border fluctuations are
+                            // re-sampled when actual sequencing is performed and the
+                            // two samples may differs. However, on the average, the
+                            // effect of the expansion should be mitigated
+                            const auto target_exp = target_it->get_expanded(
+                              -target_border_fluct_dist(random_generator),
+                              target_border_fluct_dist(random_generator)
+                            );
 
-                            // add the overlap size
-                            in_targets += targeted_region.size();
+                            // evaluate the overlap between the fragment and the region
+                            const auto targeted_region = intersect(target_exp, fragment);
+
+                            if (pos <= targeted_region.end()) {
+
+                                // add the overlap size + the target fluctuations
+                                in_targets += targeted_region.end() + 1
+                                                - std::max(pos, targeted_region.begin());
+
+                                pos = targeted_region.end() + 1;
+                            }
 
                             ++target_it;
                         }
@@ -2426,8 +2480,10 @@ private:
      * regions `target_regions` should be that specified by the
      * parameter `coverage`.
      *
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in] seq_targets are the sequencing targets
      * @param[in] target_regions are the targeted regions
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] chromosome_ids is the set of chromosome identifiers
      *       whose reads will be simulated
      * @param[in] coverage is the aimed coverage
@@ -2435,9 +2491,11 @@ private:
      *       The order of the returned list matches that of
      *       `mutations_list`
      */
+    template<IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
     std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData>
     get_initial_data(const SequencingTargets& seq_targets,
                      const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
+                     BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                      const std::set<ChromosomeId>& chromosome_ids,
                      const double& coverage)
     {
@@ -2451,7 +2509,8 @@ private:
             const auto sample_id = leaf.get_sample().get_id();
 
             record_allelic_size_in_targets(simulation_data[sample_id], non_relevant[sample_id],
-                                           leaf_mutations, target_regions, chromosome_ids);
+                                           leaf_mutations, target_regions, target_border_fluct_dist,
+                                           chromosome_ids);
         }
 
         const auto total_target_size = get_total_target_size(target_regions);
@@ -2464,7 +2523,8 @@ private:
             for (const auto& [cell_id, num_of_cells]: sample_target.num_of_wild_types) {
                 record_allelic_size_in_targets(sample_data, non_relevant_in_sample,
                                                wild_type_genomes.at(cell_id),
-                                               target_regions, chromosome_ids);
+                                               target_regions, target_border_fluct_dist,
+                                               chromosome_ids);
             }
 
             if (sample_id != NORMAL_SAMPLE_ID
@@ -2542,8 +2602,11 @@ private:
      * are saved.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
-     * @param[in,out] targets are the sequencing targets
+     * @param[in,out] seq_targets are the sequencing targets
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] chromosome_ids is the set of chromosome identifiers whose reads will be
      *      simulated
      * @param[in] coverage is the aimed coverage
@@ -2554,16 +2617,19 @@ private:
      * @param[in] progress_bar is the progress bar
      * @return the statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     SampleSetStatistics generate_reads(SEQUENCER& sequencer, SequencingTargets& seq_targets,
                                        const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
+                                       BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                                        const std::set<ChromosomeId>& chromosome_ids,
                                        const double& coverage, const std::string& base_name,
                                        const bool& missed_SID_statistics, const bool& germinal_statistics,
                                        UI::ProgressBar& progress_bar)
     {
-        auto read_simulation_data = get_initial_data(seq_targets, target_regions, chromosome_ids, coverage);
+        auto read_simulation_data = get_initial_data(seq_targets, target_regions,
+                                                     target_border_fluct_dist,
+                                                     chromosome_ids, coverage);
 
         using namespace CLONES::IO::FASTA;
 
@@ -2591,11 +2657,13 @@ private:
 
                 generate_chromosome_reads(sequencer, statistics, read_simulation_data,
                                           chr_data, seq_targets, target_regions,
+                                          target_border_fluct_dist,
                                           total_steps, steps, missed_SID_statistics,
                                           germinal_statistics, progress_bar, &SAM_stream);
             } else {
                 generate_chromosome_reads(sequencer, statistics, read_simulation_data,
                                           chr_data, seq_targets, target_regions,
+                                          target_border_fluct_dist,
                                           total_steps, steps, missed_SID_statistics,
                                           germinal_statistics, progress_bar);
             }
@@ -2928,9 +2996,11 @@ public:
      * depends on the specified coverage.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
      * @param[in,out] sequencer is the sequencer
      * @param[in] forest is a phylogenetic forest
      * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
      * @param[in] chromosome_ids is the set of chromosome identifiers whose reads will be
      *      simulated
      * @param[in] coverage is the aimed coverage
@@ -2953,10 +3023,11 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                    const std::vector<GenomicRegion>& target_regions,
+                                   BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
                                    const std::set<ChromosomeId>& chromosome_ids,
                                    const double& coverage, const bool& produce_normal_sample,
                                    const double purity, const bool& with_pre_neoplastic=true,
@@ -2999,9 +3070,65 @@ public:
         UI::ProgressBar progress_bar(progress_bar_stream, quiet);
 
         return generate_reads<SEQUENCER>(sequencer, seq_targets, target_map,
+                                         target_border_fluct_dist,
                                          chromosome_ids, coverage, base_name,
                                          missed_SID_statistics,
                                          germinal_statistics, progress_bar);
+    }
+
+    /**
+     * @brief Generate simulated reads for a list of sample genome mutations
+     *
+     * This method generates simulated reads for a list of sample genome mutations and,
+     * if requested, writes the corresponding SAM alignments. The number of simulated reads
+     * depends on the specified coverage.
+     *
+     * @tparam SEQUENCER is the sequencer model type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in] forest is a phylogenetic forest
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] chromosome_ids is the set of chromosome identifiers whose reads will be
+     *      simulated
+     * @param[in] coverage is the aimed coverage
+     * @param[in] produce_normal_sample is a Boolean flag to produce/avoid a normal sample
+     * @param[in] purity is ratio between the number of sampled tumour cells, which are
+     *              represented in the mutation list, and that of the overall sampled
+     *              cells which contains normal cells too
+     * @param[in] with_pre_neoplastic is a Boolean flag to consider/avoid pre-neoplastic
+     *              mutations (default: true)
+     * @param[in] with_germinal is a Boolean flag to consider/avoid germinal mutations
+     *              (default: true)
+     * @param[in] base_name is the prefix of the filename (default: "chr_")
+     * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics
+     *      about SIDs that never occurred in the chromosome reads
+     * @param[in] germinal_statistics is a Boolean flag that enable/disable statistics
+     *      about germinal mutations
+     * @param[in] progress_bar_stream is the output stream for the progress bar
+     *              (default: std::cout)
+     * @param[in] quiet is a Boolean flag to avoid progress bar and user messages
+     *              (default: false)
+     * @return the sample set statistics about the generated reads
+     */
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
+                                          const std::vector<GenomicRegion>& target_regions,
+                                          const std::set<ChromosomeId>& chromosome_ids,
+                                          const double& coverage, const bool& produce_normal_sample,
+                                          const double purity, const bool& with_pre_neoplastic=true,
+                                          const bool& with_germinal=true, const std::string& base_name="chr_",
+                                          const bool& missed_SID_statistics=false,
+                                          const bool& germinal_statistics=false,
+                                          std::ostream& progress_bar_stream=std::cout,
+                                          const bool quiet=false)
+    {
+        std::discrete_distribution<int> target_border_fluct_dist{1.0};
+
+        return this->operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                                chromosome_ids, coverage, produce_normal_sample, purity,
+                                with_pre_neoplastic, with_germinal, base_name,
+                                missed_SID_statistics, germinal_statistics,
+                                progress_bar_stream, quiet);
     }
 
     /**
@@ -3036,8 +3163,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::set<ChromosomeId>& chromosome_ids,
                                           const double& coverage, const bool& produce_normal_sample,
@@ -3064,6 +3191,56 @@ public:
      * depends on the specified coverage.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in] forest is a phylogenetic forest
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
+     * @param[in] chromosome_ids is the set of chromosome identifiers whose reads will be
+     *      simulated
+     * @param[in] coverage is the aimed coverage
+     * @param[in] with_pre_neoplastic is a Boolean flag to consider/avoid pre-neoplastic
+     *              mutations (default: true)
+     * @param[in] with_germinal is a Boolean flag to consider/avoid germinal mutations
+     *              (default: true)
+     * @param[in] base_name is the prefix of the filename (default: "chr_")
+     * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics
+     *      about SIDs that never occurred in the chromosome reads
+     * @param[in] germinal_statistics is a Boolean flag that enable/disable statistics
+     *      about germinal mutations
+     * @param[in] progress_bar_stream is the output stream for the progress bar
+     *              (default: std::cout)
+     * @param[in] quiet is a Boolean flag to avoid progress bar and user messages
+     *              (default: false)
+     * @return the sample set statistics about the generated reads
+     */
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
+                                          const std::vector<GenomicRegion>& target_regions,
+                                          BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
+                                          const std::set<ChromosomeId>& chromosome_ids,
+                                          const double& coverage, const bool& with_pre_neoplastic=true,
+                                          const bool& with_germinal=true, const std::string& base_name="chr_",
+                                          const bool& missed_SID_statistics=false,
+                                          const bool& germinal_statistics=false,
+                                          std::ostream& progress_bar_stream=std::cout,
+                                          const bool quiet=false)
+    {
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          chromosome_ids, coverage, false, 1.0, with_pre_neoplastic,
+                          with_germinal, base_name, missed_SID_statistics,
+                          germinal_statistics, progress_bar_stream, quiet);
+    }
+
+    /**
+     * @brief Generate simulated reads for a list of sample genome mutations
+     *
+     * This method generates simulated reads for a list of sample genome mutations and,
+     * if requested, writes the corresponding SAM alignments. The number of simulated reads
+     * depends on the specified coverage.
+     *
+     * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
      * @param[in] forest is a phylogenetic forest
      * @param[in] target_regions are the regions targeted by sequencing
@@ -3085,8 +3262,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const std::set<ChromosomeId>& chromosome_ids,
@@ -3097,8 +3274,11 @@ public:
                                           std::ostream& progress_bar_stream=std::cout,
                                           const bool quiet=false)
     {
-        return operator()(sequencer, forest, target_regions, chromosome_ids, coverage, false, 1.0,
-                          with_pre_neoplastic, with_germinal, base_name, missed_SID_statistics,
+        std::discrete_distribution<int> target_border_fluct_dist{1.0};
+
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          chromosome_ids, coverage, with_pre_neoplastic,
+                          with_germinal, base_name, missed_SID_statistics,
                           germinal_statistics, progress_bar_stream, quiet);
     }
 
@@ -3131,8 +3311,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::set<ChromosomeId>& chromosome_ids,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
@@ -3157,6 +3337,60 @@ public:
      * depends on the specified coverage.
      *
      * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in] forest is a phylogenetic forest
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
+     * @param[in] coverage is the aimed coverage
+     * @param[in] produce_normal_sample is a Boolean flag to produce/avoid a normal sample
+     * @param[in] purity is ratio between the number of sampled tumour cells, which are
+     *              represented in the mutation list, and that of the overall sampled
+     *              cells which contains normal cells too
+     * @param[in] with_pre_neoplastic is a Boolean flag to consider/avoid pre-neoplastic
+     *              mutations (default: true)
+     * @param[in] with_germinal is a Boolean flag to consider/avoid germinal mutations
+     *              (default: true)
+     * @param[in] base_name is the prefix of the filename (default: "chr_")
+     * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics
+     *      about SIDs that never occurred in the chromosome reads
+     * @param[in] germinal_statistics is a Boolean flag that enable/disable statistics
+     *      about germinal mutations
+     * @param[in] progress_bar_stream is the output stream for the progress bar
+     *              (default: std::cout)
+     * @param[in] quiet is a Boolean flag to avoid progress bar and user messages
+     *              (default: false)
+     * @return the sample set statistics about the generated reads
+     */
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
+                                          const std::vector<GenomicRegion>& target_regions,
+                                          BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
+                                          const double& coverage, const bool& produce_normal_sample,
+                                          const double purity, const bool& with_pre_neoplastic=true,
+                                          const bool& with_germinal=true, const std::string& base_name="chr_",
+                                          const bool& missed_SID_statistics=false,
+                                          const bool& germinal_statistics=false,
+                                          std::ostream& progress_bar_stream=std::cout,
+                                          const bool quiet=false)
+    {
+        const auto chromosome_ids = get_genome_chromosome_ids(forest.get_germline_mutations());
+
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          chromosome_ids, coverage, produce_normal_sample, purity,
+                          with_pre_neoplastic, with_germinal, base_name, missed_SID_statistics,
+                          germinal_statistics, progress_bar_stream, quiet);
+    }
+
+    /**
+     * @brief Generate simulated reads for a list of sample genome mutations
+     *
+     * This method generates simulated reads for a list of sample genome mutations and,
+     * if requested, writes the corresponding SAM alignments. The number of simulated reads
+     * depends on the specified coverage.
+     *
+     * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
      * @param[in] forest is a phylogenetic forest
      * @param[in] target_regions are the regions targeted by sequencing
@@ -3180,8 +3414,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const bool& produce_normal_sample,
@@ -3192,13 +3426,13 @@ public:
                                           std::ostream& progress_bar_stream=std::cout,
                                           const bool quiet=false)
     {
-        const auto chromosome_ids = get_genome_chromosome_ids(forest.get_germline_mutations());
+        std::discrete_distribution<int> target_border_fluct_dist{1.0};
 
-        return operator()(sequencer, forest, target_regions, chromosome_ids, coverage, produce_normal_sample,
-                          purity, with_pre_neoplastic, with_germinal, base_name, missed_SID_statistics,
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          coverage, produce_normal_sample, purity, with_pre_neoplastic,
+                          with_germinal, base_name, missed_SID_statistics,
                           germinal_statistics, progress_bar_stream, quiet);
     }
-
 
     /**
      * @brief Generate simulated reads for a list of sample genome mutations
@@ -3230,8 +3464,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const bool& produce_normal_sample,
                                           const double purity, const bool& with_pre_neoplastic=true,
@@ -3245,6 +3479,52 @@ public:
 
         return operator()(sequencer, forest, target_regions, coverage, produce_normal_sample,
                           purity, with_pre_neoplastic, with_germinal, base_name,
+                          missed_SID_statistics, germinal_statistics, progress_bar_stream, quiet);
+    }
+
+    /**
+     * @brief Generate simulated reads for a list of sample genome mutations
+     *
+     * This method generates simulated reads for a list of sample genome mutations and,
+     * if requested, writes the corresponding SAM alignments. The number of simulated reads
+     * depends on the specified coverage.
+     *
+     * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in] forest is a phylogenetic forest
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
+     * @param[in] coverage is the aimed coverage
+     * @param[in] with_pre_neoplastic is a Boolean flag to consider/avoid pre-neoplastic
+     *              mutations (default: true)
+     * @param[in] with_germinal is a Boolean flag to consider/avoid germinal mutations
+     *              (default: true)
+     * @param[in] base_name is the prefix of the filename (default: "chr_")
+     * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics
+     *      about SIDs that never occurred in the chromosome reads
+     * @param[in] germinal_statistics is a Boolean flag that enable/disable statistics
+     *      about germinal mutations
+     * @param[in] progress_bar_stream is the output stream for the progress bar
+     *              (default: std::cout)
+     * @param[in] quiet is a Boolean flag to avoid progress bar and user messages
+     *              (default: false)
+     * @return the sample set statistics about the generated reads
+     */
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
+                                          const std::vector<GenomicRegion>& target_regions,
+                                          BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
+                                          const double& coverage, const bool& with_pre_neoplastic=true,
+                                          const bool& with_germinal=true, const std::string& base_name="chr_",
+                                          const bool& missed_SID_statistics=false,
+                                          const bool& germinal_statistics=false,
+                                          std::ostream& progress_bar_stream=std::cout,
+                                          const bool quiet=false)
+    {
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          coverage, false, 1.0, with_pre_neoplastic, with_germinal, base_name,
                           missed_SID_statistics, germinal_statistics, progress_bar_stream, quiet);
     }
 
@@ -3275,8 +3555,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
@@ -3286,9 +3566,12 @@ public:
                                           std::ostream& progress_bar_stream=std::cout,
                                           const bool quiet=false)
     {
-        return operator()(sequencer, forest, target_regions, coverage, false, 1.0, with_pre_neoplastic,
-                          with_germinal, base_name, missed_SID_statistics, germinal_statistics,
-                          progress_bar_stream, quiet);
+        std::discrete_distribution<int> target_border_fluct_dist{1.0};
+
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          coverage, with_pre_neoplastic, with_germinal, base_name,
+                          missed_SID_statistics, germinal_statistics, progress_bar_stream,
+                          quiet);
     }
 
     /**
@@ -3317,8 +3600,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
                                           const bool& with_germinal=true, const std::string& base_name="chr_",
@@ -3332,6 +3615,55 @@ public:
         return operator()(sequencer, forest, target_regions, coverage, with_pre_neoplastic, with_germinal,
                           base_name, missed_SID_statistics, germinal_statistics, progress_bar_stream,
                           quiet);
+    }
+
+    /**
+     * @brief Generate simulated reads for a list of sample genome mutations
+     *
+     * This method generates simulated reads for a list of sample genome mutations and,
+     * if requested, writes the corresponding SAM alignments. The number of simulated reads
+     * depends on the specified coverage.
+     *
+     * @tparam SEQUENCER is the sequencer model type
+     * @tparam BORDER_FLUCTUATION_DIST is the target border fluctuation distribution type
+     * @param[in,out] sequencer is the sequencer
+     * @param[in] forest is a phylogenetic forest
+     * @param[in] target_regions are the regions targeted by sequencing
+     * @param[in] target_border_fluct_dist is the distribution of the target border fluctuations
+     * @param[in] coverage is the aimed coverage
+     * @param[in] purity is the aimed sample purity
+     * @param[in] with_pre_neoplastic is a Boolean flag to consider/avoid pre-neoplastic
+     *              mutations (default: true)
+     * @param[in] with_germinal is a Boolean flag to consider/avoid germinal mutations
+     *              (default: true)
+     * @param[in] base_name is the prefix of the filename (default: "chr_")
+     * @param[in] missed_SID_statistics is a Boolean flag that enable/disable statistics
+     *      about SIDs that never occurred in the chromosome reads
+     * @param[in] germinal_statistics is a Boolean flag that enable/disable statistics
+     *      about germinal mutations
+     * @param[in] progress_bar_stream is the output stream for the progress bar
+     *              (default: std::cout)
+     * @param[in] quiet is a Boolean flag to avoid progress bar and user messages
+     *              (default: false)
+     * @return the sample set statistics about the generated reads
+     */
+    template<typename SEQUENCER, IntDistribution<RANDOM_GENERATOR> BORDER_FLUCTUATION_DIST>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
+                                          const std::vector<GenomicRegion>& target_regions,
+                                          BORDER_FLUCTUATION_DIST& target_border_fluct_dist,
+                                          const double& coverage, const double& purity,
+                                          const bool& with_pre_neoplastic=true,
+                                          const bool& with_germinal=true, const std::string& base_name="chr_",
+                                          const bool& missed_SID_statistics=false,
+                                          const bool& germinal_statistics=false,
+                                          std::ostream& progress_bar_stream=std::cout,
+                                          const bool quiet=false)
+    {
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          coverage, false, purity, with_pre_neoplastic, with_germinal,
+                          base_name, missed_SID_statistics, germinal_statistics,
+                          progress_bar_stream, quiet);
     }
 
     /**
@@ -3362,8 +3694,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const double& purity,
@@ -3374,9 +3706,12 @@ public:
                                           std::ostream& progress_bar_stream=std::cout,
                                           const bool quiet=false)
     {
-        return operator()(sequencer, forest, target_regions, coverage, false, purity, with_pre_neoplastic,
-                          with_germinal, base_name, missed_SID_statistics, germinal_statistics,
-                          progress_bar_stream, quiet);
+        std::discrete_distribution<int> target_border_fluct_dist{1.0};
+
+        return operator()(sequencer, forest, target_regions, target_border_fluct_dist,
+                          coverage, purity, with_pre_neoplastic, with_germinal, base_name,
+                          missed_SID_statistics, germinal_statistics, progress_bar_stream,
+                          quiet);
     }
 
     /**
@@ -3406,8 +3741,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const double& purity,
                                           const bool& with_pre_neoplastic=true,

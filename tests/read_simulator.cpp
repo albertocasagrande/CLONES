@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.5
- * @date 2026-12-03
+ * @version 1.6
+ * @date 2026-12-04
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -389,6 +389,7 @@ struct ReadSimulatorFixture
         std::string CIGAR;                          //!< The CIGAR string
         std::string sequence;                       //!< The read sequence
         size_t Hamming_distance;                    //!< The value of the NM tag
+        std::string cell;                           //!< The value of the CB tag
 
         /**
          * @brief Compare two reads
@@ -440,10 +441,13 @@ struct ReadSimulatorFixture
                 // the tags follow the quality string
                 std::string qual, tag;
                 size_t NM{0};
+                std::string cell;
                 line_stream >> qual;
                 while (line_stream >> tag) {
                     if (tag.starts_with("NM:i:")) {
                         NM = std::stoul(tag.substr(5));
+                    } else if (tag.starts_with("CB:Z:")) {
+                        cell = tag.substr(5);
                     }
                 }
 
@@ -455,7 +459,7 @@ struct ReadSimulatorFixture
 
                 reads.push_back({qname, GenomicPosition::stochr(rname), pos,
                                  static_cast<ChrPosition>(pos + seq.size() - 1),
-                                 cigar, seq, NM});
+                                 cigar, seq, NM, cell});
             }
         }
 
@@ -638,6 +642,325 @@ BOOST_AUTO_TEST_CASE(templates_bounded_by_sample_DNA)
 
     BOOST_CHECK_GT(total_read_size, 0);
     BOOST_CHECK_LE(total_read_size, get_sample_DNA({chr2_target}));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+/**
+ * @brief Check whether reads lay in expanded target regions
+ *
+ * Every read must lay in one of the target regions expanded by
+ * `begin_offset` and `end_offset`, i.e., in
+ * [`begin`+`begin_offset`, `end`+`end_offset`], and in its chromosome.
+ *
+ * @param reads are the reads to be checked
+ * @param target_regions are the original target regions
+ * @param begin_offset is the offset of the target region begins
+ * @param end_offset is the offset of the target region ends
+ */
+void check_reads_in_expanded_targets(const std::vector<ReadSimulatorFixture::SAMRead>& reads,
+                                     const std::vector<CLONES::Mutations::GenomicRegion>& target_regions,
+                                     const int begin_offset, const int end_offset)
+{
+    using namespace CLONES::Mutations;
+
+    for (const auto& read : reads) {
+        const bool in_a_target = std::any_of(target_regions.begin(), target_regions.end(),
+                                             [&](const GenomicRegion& region) {
+                                                 const long long begin = region.begin();
+                                                 const long long end = region.end();
+
+                                                 return region.get_chromosome_id() == read.chr_id
+                                                        && begin + begin_offset <= read.begin
+                                                        && read.end <= end + end_offset;
+                                             });
+
+        BOOST_TEST_CONTEXT("read on chr " << static_cast<int>(read.chr_id) << " ["
+                                          << read.begin << "," << read.end << "]") {
+            BOOST_CHECK(in_a_target);
+            BOOST_CHECK_GE(read.begin, 1);
+            BOOST_CHECK_LE(read.end, ReadSimulatorFixture::chr_sizes[read.chr_id-1]);
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_SUITE(target_border_fluctuation, ReadSimulatorFixture)
+
+BOOST_AUTO_TEST_CASE(null_fluctuation)
+{
+    using namespace CLONES::Mutations;
+
+    // a fluctuation distribution that always returns 0 must behave as
+    // the version of the method that does not take it
+    const std::vector<GenomicRegion> target_regions{{1, 50, 120}, {1, 250, 400},
+                                                    {2, 80, 200}, {2, 500, 600}};
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 5;
+
+    std::uniform_int_distribution<int> fluct_dist(0, 0);
+
+    auto simulator = get_simulator("null_fluct");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1, 2}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("null_fluct");
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    check_reads_in_expanded_targets(reads, target_regions, 0, 0);
+}
+
+BOOST_AUTO_TEST_CASE(reads_within_fluctuated_borders)
+{
+    using namespace CLONES::Mutations;
+
+    // the target regions are far enough from the chromosome ends and from
+    // one another for their expansion to be neither trimmed nor merged
+    const std::vector<GenomicRegion> target_regions{{1, 100, 150}, {1, 220, 260},
+                                                    {2, 280, 330}};
+    const int max_fluct = 20;
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 5;
+
+    std::uniform_int_distribution<int> fluct_dist(0, max_fluct);
+
+    auto simulator = get_simulator("fluct");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1, 2}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("fluct");
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    // no read lays beyond the maximum fluctuation of the borders
+    check_reads_in_expanded_targets(reads, target_regions, -max_fluct, max_fluct);
+
+    // the borders actually fluctuate: some reads cross the original
+    // begins and some reads cross the original ends
+    size_t crossing_begin{0}, crossing_end{0};
+    for (const auto& read : reads) {
+        for (const auto& region : target_regions) {
+            if (region.get_chromosome_id() != read.chr_id) {
+                continue;
+            }
+            if (read.begin < region.begin() && region.begin() <= read.begin + max_fluct) {
+                ++crossing_begin;
+            }
+            if (region.end() < read.end && read.end <= region.end() + max_fluct) {
+                ++crossing_end;
+            }
+        }
+    }
+
+    BOOST_CHECK_GT(crossing_begin, 0);
+    BOOST_CHECK_GT(crossing_end, 0);
+}
+
+BOOST_AUTO_TEST_CASE(negative_fluctuation)
+{
+    using namespace CLONES::Mutations;
+
+    // a negative fluctuation shrinks the target regions
+    const std::vector<GenomicRegion> target_regions{{1, 100, 200}, {2, 280, 380}};
+    const int fluct = -10;
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 5;
+
+    std::uniform_int_distribution<int> fluct_dist(fluct, fluct);
+
+    auto simulator = get_simulator("negative_fluct");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1, 2}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("negative_fluct");
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    check_reads_in_expanded_targets(reads, target_regions, -fluct, fluct);
+}
+
+BOOST_AUTO_TEST_CASE(fluctuation_at_chromosome_ends)
+{
+    using namespace CLONES::Mutations;
+
+    // the expanded target regions exceed the chromosome ends
+    const std::vector<GenomicRegion> target_regions{{1, 1, 40}, {1, 270, 300},
+                                                    {2, 10, 40}, {2, 370, 400}};
+    const int max_fluct = 50;
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 5;
+
+    std::uniform_int_distribution<int> fluct_dist(0, max_fluct);
+
+    auto simulator = get_simulator("fluct_ends");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1, 2}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("fluct_ends");
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    // the reads stay in the chromosomes
+    check_reads_in_expanded_targets(reads, target_regions, -max_fluct, max_fluct);
+
+    std::set<ChromosomeId> chr_ids;
+    size_t total_read_size{0};
+    for (const auto& read : reads) {
+        chr_ids.insert(read.chr_id);
+        total_read_size += read.end - read.begin + 1;
+    }
+
+    BOOST_CHECK(chr_ids.count(1) > 0);
+    BOOST_CHECK(chr_ids.count(2) > 0);
+
+    // the expansions trimmed by the chromosome ends must not reduce the
+    // number of reads, which only depends on the aimed coverage
+    const double expected_read_size = coverage * get_target_size(target_regions);
+
+    BOOST_CHECK_GT(total_read_size, 0.9 * expected_read_size);
+    BOOST_CHECK_LT(total_read_size, 1.1 * expected_read_size);
+}
+
+BOOST_AUTO_TEST_CASE(fluctuation_preserves_chromosome_balance)
+{
+    using namespace CLONES::Mutations;
+
+    // two equally sized target regions whose expansions are fully contained
+    // in both the alleles of their chromosomes, i.e., chromosome 1 and the
+    // fragment [250,400] of allele 0 in chromosome 2
+    const std::vector<GenomicRegion> target_regions{{1, 130, 170}, {2, 300, 340}};
+    const int max_fluct = 50;
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 5;
+
+    std::uniform_int_distribution<int> fluct_dist(0, max_fluct);
+
+    auto simulator = get_simulator("fluct_balance");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1, 2}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("fluct_balance");
+
+    check_reads_in_expanded_targets(reads, target_regions, -max_fluct, max_fluct);
+
+    std::map<ChromosomeId, size_t> num_of_reads;
+    for (const auto& read : reads) {
+        ++num_of_reads[read.chr_id];
+    }
+
+    // the targets contain the same sample DNA, so the reads must be evenly
+    // split between the chromosomes, independently of the order in which
+    // the chromosomes are processed
+    BOOST_REQUIRE_GT(num_of_reads[1], 0);
+    BOOST_REQUIRE_GT(num_of_reads[2], 0);
+
+    const double ratio = static_cast<double>(num_of_reads[2]) / num_of_reads[1];
+
+    BOOST_CHECK_GT(ratio, 2.0/3);
+    BOOST_CHECK_LT(ratio, 1.5);
+}
+
+BOOST_AUTO_TEST_CASE(overlapping_expanded_targets)
+{
+    using namespace CLONES::Mutations;
+
+    // the target regions are disjoint, but their expansions always overlap
+    const std::vector<GenomicRegion> target_regions{{1, 100, 140}, {1, 145, 185}};
+    const int min_fluct = 10, max_fluct = 30;
+
+    std::ostringstream progress_stream;
+
+    // a high coverage makes the reads densely tile the alleles
+    const double coverage = 0.9 * get_max_coverage(target_regions);
+
+    std::uniform_int_distribution<int> fluct_dist(min_fluct, max_fluct);
+
+    auto simulator = get_simulator("fluct_overlap");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    const auto reads = get_reads("fluct_overlap");
+
+    BOOST_REQUIRE_GT(reads.size(), 0);
+
+    check_reads_in_expanded_targets(reads, target_regions, -max_fluct, max_fluct);
+
+    // every cell has two copies of chromosome 1 and the bases in the overlap
+    // of the expanded targets are sequenced at most once per allele, so
+    // no position is covered by more than two reads of the same cell
+    std::map<std::string, std::map<ChrPosition, size_t>> cell_depth;
+    size_t total_read_size{0};
+    for (const auto& read : reads) {
+        BOOST_REQUIRE(!read.cell.empty());
+
+        auto& depth = cell_depth[read.cell];
+        for (auto pos = read.begin; pos <= read.end; ++pos) {
+            ++depth[pos];
+        }
+        total_read_size += read.end - read.begin + 1;
+    }
+
+    size_t max_depth{0};
+    for (const auto& [cell, depth] : cell_depth) {
+        for (const auto& [pos, value] : depth) {
+            max_depth = std::max(max_depth, value);
+        }
+    }
+
+    BOOST_CHECK_LE(max_depth, 2);
+
+    // the overlap of the expanded targets does not change the number of reads
+    const double expected_read_size = coverage * get_target_size(target_regions);
+
+    BOOST_CHECK_GT(total_read_size, 0.9 * expected_read_size);
+    BOOST_CHECK_LT(total_read_size, 1.1 * expected_read_size);
+}
+
+BOOST_AUTO_TEST_CASE(fluctuation_preserves_coverage)
+{
+    using namespace CLONES::Mutations;
+
+    const std::vector<GenomicRegion> target_regions{{1, 100, 200}};
+    const int max_fluct = 20;
+
+    std::ostringstream progress_stream;
+
+    const double coverage = get_max_coverage(target_regions) / 2;
+
+    std::uniform_int_distribution<int> fluct_dist(0, max_fluct);
+
+    auto simulator = get_simulator("fluct_coverage");
+    BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, target_regions, fluct_dist,
+                                     {1}, coverage, false, 1.0, true, true, "chr_",
+                                     false, false, progress_stream, true));
+
+    size_t total_read_size{0};
+    for (const auto& read : get_reads("fluct_coverage")) {
+        total_read_size += read.end - read.begin + 1;
+    }
+
+    // the border fluctuation moves the reads, but it does not change
+    // their number, which only depends on the aimed coverage
+    const double expected_read_size = coverage * get_target_size(target_regions);
+
+    BOOST_CHECK_GT(total_read_size, 0.9 * expected_read_size);
+    BOOST_CHECK_LT(total_read_size, 1.1 * expected_read_size);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
