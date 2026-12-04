@@ -2,8 +2,8 @@
  * @file genomic_region.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements genomic region
- * @version 1.3
- * @date 2026-11-20
+ * @version 1.4
+ * @date 2026-12-04
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -143,6 +143,20 @@ bool GenomicRegion::strictly_contains(const SID& mutation) const
     const auto mutation_region = mutation.get_region();
 
     return strictly_contains(mutation_region);
+}
+
+GenomicRegion GenomicRegion::get_expanded(int begin_offset, int end_offset) const
+{
+    ChrPosition new_begin{0};
+
+    if (begin_offset > 0 
+            || initial_pos.position >= static_cast<ChrPosition>(-begin_offset)) {
+        new_begin = initial_pos.position + begin_offset;
+    }
+
+    const ChrPosition new_end{end() + end_offset};
+    
+    return GenomicRegion{initial_pos.chr_id, new_begin, new_end};
 }
 
 GenomicRegion intersect(const GenomicRegion& A, const GenomicRegion& B)

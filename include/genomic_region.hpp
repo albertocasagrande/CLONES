@@ -2,8 +2,8 @@
  * @file genomic_region.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines genomic regions
- * @version 1.7
- * @date 2026-11-20
+ * @version 1.8
+ * @date 2026-12-04
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -500,6 +500,32 @@ public:
      * @return a reference to the updated genomic region
      */
     GenomicRegion& join(GenomicRegion& contiguous_region);
+
+    /**
+     * @brief Expand the region
+     * 
+     * This method expand the region according to the begin
+     * and end offset.
+     * 
+     * @param begin_offset is the offset of the region begin 
+     * @param end_offset is the offset of the region end
+     * @return the expanded region
+     */
+    GenomicRegion get_expanded(int begin_offset, int end_offset) const;
+
+    /**
+     * @brief Expand the region
+     * 
+     * This method expand the region according to the begin
+     * and end offset.
+     * 
+     * @param offset is the offset of the region begin and end
+     * @return the expanded region
+     */
+    inline GenomicRegion get_expanded(int offset) const
+    {
+        return get_expanded(-offset, offset);
+    }
 
     /**
      * @brief Save a genomic region in an archive
