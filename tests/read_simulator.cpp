@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.5
- * @date 2026-12-03
+ * @version 1.6
+ * @date 2026-12-09
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -389,6 +389,7 @@ struct ReadSimulatorFixture
         std::string CIGAR;                          //!< The CIGAR string
         std::string sequence;                       //!< The read sequence
         size_t Hamming_distance;                    //!< The value of the NM tag
+        std::string cell;                           //!< The value of the CB tag
 
         /**
          * @brief Compare two reads
@@ -440,10 +441,13 @@ struct ReadSimulatorFixture
                 // the tags follow the quality string
                 std::string qual, tag;
                 size_t NM{0};
+                std::string cell;
                 line_stream >> qual;
                 while (line_stream >> tag) {
                     if (tag.starts_with("NM:i:")) {
                         NM = std::stoul(tag.substr(5));
+                    } else if (tag.starts_with("CB:Z:")) {
+                        cell = tag.substr(5);
                     }
                 }
 
@@ -455,7 +459,7 @@ struct ReadSimulatorFixture
 
                 reads.push_back({qname, GenomicPosition::stochr(rname), pos,
                                  static_cast<ChrPosition>(pos + seq.size() - 1),
-                                 cigar, seq, NM});
+                                 cigar, seq, NM, cell});
             }
         }
 

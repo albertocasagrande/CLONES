@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.46
- * @date 2026-12-03
+ * @version 1.47
+ * @date 2026-12-09
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -1808,13 +1808,14 @@ private:
      * @param[in] germline_fragment is a pointer to the germinal the allele fragment.
      *          No germinal mutation is considered when it is set to `nullptr`
      * @param[in] fragment is the allele fragment for which reads must be generated
+     * @param[in] pos is the position from which the reads can be produced
      * @param[in] total_steps is the total number of steps required to complete the overall procedure
      * @param[in,out] steps is the number of performed steps
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     void generate_fragment_reads(SEQUENCER& sequencer,
                                  ReadTissueSimulationData& sample_simulation_data,
                                  ChrSampleStatistics& chr_statistics,
@@ -1823,18 +1824,23 @@ private:
                                  const CLONES::Mutants::CellId& cell_id,
                                  const AlleleFragment* germline_fragment,
                                  const AlleleFragment& fragment,
+                                 ChrPosition& pos,
                                  const size_t& total_steps, size_t& steps,
                                  CLONES::UI::ProgressBar& progress_bar, std::ostream* SAM_stream)
     {
-        if (fragment.size() >= get_fragment_size_threshold()
+        pos = std::max(fragment.begin(), pos);
+        const size_t available_in_frag = (pos <= fragment.end() ? fragment.end() + 1 - pos : 0);
+
+        if (fragment.size() >= get_fragment_size_threshold() && available_in_frag > 0
                 && sample_simulation_data.missing_templates > 0) {
-            const double hit_probability = static_cast<double>(fragment.size())/
-                                        sample_simulation_data.non_covered_allelic_size;
+            const double hit_probability = 
+                (available_in_frag >= sample_simulation_data.non_covered_allelic_size?
+                 1.0:static_cast<double>(available_in_frag)/sample_simulation_data.non_covered_allelic_size);
             std::binomial_distribution<size_t> b_dist(sample_simulation_data.missing_templates,
                                                       hit_probability);
 
             // the fragment is split in fragment.size()/insert_size_mean chunks at most
-            const size_t max_num_of_chunks = std::floor(fragment.size()/insert_size_mean);
+            const size_t max_num_of_chunks = std::floor(available_in_frag/insert_size_mean);
 
             const size_t num_of_inserts = std::min(max_num_of_chunks,
                                                    std::min(b_dist(random_generator),
@@ -1846,7 +1852,6 @@ private:
 
             const auto& somatic_mutations = fragment.get_mutations();
 
-            size_t pos{fragment.begin()};
             for (size_t i=0; i<num_of_inserts && pos <= fragment.end(); ++i) {
                 pos += sample_gap_to_next_insert(fragment, pos, num_of_inserts-i);
 
@@ -1881,7 +1886,7 @@ private:
             }
         }
 
-        sample_simulation_data.non_covered_allelic_size -= fragment.size();
+        sample_simulation_data.non_covered_allelic_size -= available_in_frag;
         steps += fragment.size();
     }
 
@@ -1905,21 +1910,20 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
-    void
-    generate_chromosome_reads(SEQUENCER& sequencer,
-                              ReadTissueSimulationData& sample_simulation_data,
-                              ChrSampleStatistics& chr_statistics,
-                              const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
-                              const std::string& sample_name,
-                              const Mutants::CellId& cell_id,
-                              const ChromosomeMutations* germline_chr_mut,
-                              const ChromosomeMutations& chr_mutations,
-                              const std::vector<GenomicRegion>& chr_target_regions,
-                              const size_t& total_steps, size_t& steps,
-                              CLONES::UI::ProgressBar& progress_bar,
-                              std::ostream* SAM_stream)
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
+    void generate_chromosome_reads(SEQUENCER& sequencer,
+                                   ReadTissueSimulationData& sample_simulation_data,
+                                   ChrSampleStatistics& chr_statistics,
+                                   const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
+                                   const std::string& sample_name,
+                                   const Mutants::CellId& cell_id,
+                                   const ChromosomeMutations* germline_chr_mut,
+                                   const ChromosomeMutations& chr_mutations,
+                                   const std::vector<GenomicRegion>& chr_target_regions,
+                                   const size_t& total_steps, size_t& steps,
+                                   CLONES::UI::ProgressBar& progress_bar,
+                                   std::ostream* SAM_stream)
     {
         Allele const* germline_allele{nullptr};
 
@@ -1932,6 +1936,7 @@ private:
                 germline_allele = &(germline_chr_mut->get_allele(germline_allele_id));
             }
 
+            ChrPosition pos{0};
             auto target_it = chr_target_regions.begin();
             for (const auto& [position, fragment] : allele.get_fragments()) {
 
@@ -1968,8 +1973,8 @@ private:
 
                     generate_fragment_reads(sequencer, sample_simulation_data, chr_statistics,
                                             chr_data, sample_name, cell_id, g_frag_ptr,
-                                            frag_in_target, total_steps, steps, progress_bar,
-                                            SAM_stream);
+                                            frag_in_target, pos, total_steps, steps,
+                                            progress_bar, SAM_stream);
 
                     ++target_it;
                 }
@@ -2007,8 +2012,8 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics&
     generate_chr_tumour_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                               ChrSampleStatistics& chr_statistics,
@@ -2058,8 +2063,8 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics&
     generate_chr_wild_type_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                                  ChrSampleStatistics& chr_statistics,
@@ -2111,8 +2116,8 @@ private:
      * @param[in,out] SAM_stream is the SAM file output stream
      * @return the sample statistics of the chromosome
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics
     generate_chromosome_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
                               ChrSampleStatistics chr_statistics,
@@ -2171,8 +2176,8 @@ private:
      * @param[in,out] progress_bar is the progress bar
      * @param[in,out] SAM_stream is the SAM file output stream
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     void generate_chromosome_reads(SEQUENCER& sequencer, SampleSetStatistics& statistics,
                                    std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData>& simulation_data,
                                    const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
@@ -2265,14 +2270,14 @@ private:
      * according to a set of target regions. This method also supports
      * sequencing partition by chromosome.
      *
-     * @param sample_data is the structure storing the quantity of DNA
+     * @param[in] sample_data is the structure storing the quantity of DNA
      *    to be sequenced according to `target_regions` and `chromosome_ids`
-     * @param non_relevant_in_sample is the structure storing the quantity
+     * @param[in] non_relevant_in_sample is the structure storing the quantity
      *    of DNA in `target_regions` that will not be sequenced by the current
      *    task because it chromosome in not contained by `chromosome_ids`
-     * @param cell_mutations is the cell mutations whose DNA has
+     * @param[in] cell_mutations is the cell mutations whose DNA has
      *    to be sequenced
-     * @param target_regions is a structure storing the regions targeted by
+     * @param[in] target_regions is a structure storing the regions targeted by
      *    the sequencing process. It is a map from the chromosome identifiers
      *    to sorted vectors of target regions in the corresponding chromosome
      * @param chromosome_ids is the chromosome identifiers whose sequencing
@@ -2293,6 +2298,7 @@ private:
                 size_t in_targets{0};
                 for (const auto& [allele_id, allele_mutations]: chr_mutations.get_alleles()) {
 
+                    ChrPosition pos{0};
                     auto target_it = chr_target_regions.begin();
                     for (const auto& [frag_pos, fragment]: allele_mutations.get_fragments()) {
 
@@ -2309,8 +2315,13 @@ private:
                             // evaluate the overlap between the fragment and the region
                             const auto targeted_region = intersect(*target_it, fragment);
 
-                            // add the overlap size
-                            in_targets += targeted_region.size();
+                            if (pos <= targeted_region.end()) {
+
+                                in_targets += targeted_region.end() + 1
+                                                - std::max(pos, targeted_region.begin());
+
+                                pos = targeted_region.end() + 1;
+                            }
 
                             ++target_it;
                         }
@@ -2543,7 +2554,8 @@ private:
      *
      * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
-     * @param[in,out] targets are the sequencing targets
+     * @param[in,out] seq_targets are the sequencing targets
+     * @param[in] target_regions are the regions targeted by sequencing
      * @param[in] chromosome_ids is the set of chromosome identifiers whose reads will be
      *      simulated
      * @param[in] coverage is the aimed coverage
@@ -2554,8 +2566,8 @@ private:
      * @param[in] progress_bar is the progress bar
      * @return the statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     SampleSetStatistics generate_reads(SEQUENCER& sequencer, SequencingTargets& seq_targets,
                                        const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
                                        const std::set<ChromosomeId>& chromosome_ids,
@@ -2953,8 +2965,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                    const std::vector<GenomicRegion>& target_regions,
                                    const std::set<ChromosomeId>& chromosome_ids,
@@ -3036,8 +3048,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::set<ChromosomeId>& chromosome_ids,
                                           const double& coverage, const bool& produce_normal_sample,
@@ -3085,8 +3097,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const std::set<ChromosomeId>& chromosome_ids,
@@ -3131,8 +3143,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::set<ChromosomeId>& chromosome_ids,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
@@ -3180,8 +3192,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const bool& produce_normal_sample,
@@ -3230,8 +3242,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const bool& produce_normal_sample,
                                           const double purity, const bool& with_pre_neoplastic=true,
@@ -3275,8 +3287,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
@@ -3317,8 +3329,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const bool& with_pre_neoplastic=true,
                                           const bool& with_germinal=true, const std::string& base_name="chr_",
@@ -3362,8 +3374,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const std::vector<GenomicRegion>& target_regions,
                                           const double& coverage, const double& purity,
@@ -3406,8 +3418,8 @@ public:
      *              (default: false)
      * @return the sample set statistics about the generated reads
      */
-    template<typename SEQUENCER,
-             std::enable_if_t<std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>, bool> = true>
+    template<typename SEQUENCER>
+        requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     inline SampleSetStatistics operator()(SEQUENCER& sequencer, const PhylogeneticForest& forest,
                                           const double& coverage, const double& purity,
                                           const bool& with_pre_neoplastic=true,
