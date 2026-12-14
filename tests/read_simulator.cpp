@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Testing read simulator
- * @version 1.6
- * @date 2026-12-09
+ * @version 1.7
+ * @date 2026-12-14
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -950,6 +950,119 @@ BOOST_AUTO_TEST_CASE(invalid_PCR_parameters)
     BOOST_CHECK_THROW(build(0.5, -0.1), std::domain_error);
     BOOST_CHECK_THROW(build(0.5, 1.0), std::domain_error);
     BOOST_CHECK_NO_THROW(build(0.5, 0.0));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_SUITE(SAM_coverage, ReadSimulatorFixture)
+
+BOOST_AUTO_TEST_CASE(coverage_purity_and_PCR)
+{
+    using namespace CLONES::Mutations;
+
+    // chromosome 1 has no CNA, so tumour and wild-type cells contain the
+    // same DNA quantity in the target, i.e., two copies of it
+    const GenomicRegion target{1, 50, 250};
+    const double target_size = target.size();
+
+    const double coverage = get_max_coverage({target}) / 5;
+
+    // the aimed number of templates before PCR amplification
+    const size_t num_of_templates = static_cast<size_t>(target_size * coverage) / read_size;
+
+    // without pre-neoplastic mutations, all the wild-type cells are
+    // copies of the embryo cell, whose identifier is 0
+    const std::string wild_type_cell(8, '0');
+
+    struct Setting
+    {
+        double purity;
+        size_t num_of_PCR_cycles;
+        double PCR_efficiency;
+    };
+
+    const std::vector<Setting> settings{{1.0, 0, 1.0}, {1.0, 3, 0.5}, {0.5, 0, 1.0},
+                                        {0.7, 2, 1.0}, {0.4, 3, 0.6}};
+
+    for (size_t i=0; i<settings.size(); ++i) {
+        const auto& [purity, num_of_cycles, efficiency] = settings[i];
+        const std::string name = "coverage_" + std::to_string(i);
+
+        BOOST_TEST_CONTEXT("purity " << purity << ", " << num_of_cycles
+                           << " PCR cycles, PCR efficiency " << efficiency) {
+
+            std::ostringstream progress_stream;
+
+            auto simulator = get_simulator(name, num_of_cycles, efficiency, 0.0);
+            BOOST_REQUIRE_NO_THROW(simulator(sequencer(), forest, {target}, {1}, coverage,
+                                             false, purity, false, true, "chr_", false,
+                                             false, progress_stream, true));
+
+            const auto reads = get_reads(name);
+            BOOST_REQUIRE_GT(reads.size(), 0);
+
+            size_t total_read_size{0}, tumour_reads{0};
+            for (const auto& read : reads) {
+                BOOST_CHECK_EQUAL(read.chr_id, 1);
+                BOOST_CHECK(target.begin() <= read.begin && read.end <= target.end());
+
+                total_read_size += read.end - read.begin + 1;
+                if (read.cell != wild_type_cell) {
+                    ++tumour_reads;
+                }
+            }
+
+            // the copies of a template evolve as a Galton-Watson process whose
+            // offspring is 1 plus a Bernoulli variable of parameter `efficiency`
+            const double copies_mean = std::pow(1 + efficiency, num_of_cycles);
+            const double copies_variance = (1 - efficiency)
+                                            * std::pow(1 + efficiency, static_cast<double>(num_of_cycles) - 1)
+                                            * (copies_mean - 1);
+
+            // `coverage` refers to the templates before PCR amplification, so the
+            // mean depth of the reads in the target is `coverage` times the mean
+            // number of copies of a template. The tolerance covers the templates
+            // dropped because they do not fit in the genome fragments (at most 1%),
+            // the rounding of the number of templates, and 5 standard deviations
+            // of the number of PCR copies.
+            const double depth = total_read_size / target_size;
+            const double expected_depth = coverage * copies_mean;
+            const double depth_tolerance = 0.01 * expected_depth
+                                            + (read_size / target_size) * copies_mean
+                                            + 5 * std::sqrt(num_of_templates * copies_variance)
+                                                * read_size / target_size;
+
+            BOOST_CHECK_SMALL(depth - expected_depth, depth_tolerance);
+
+            // the templates are uniformly placed over the sample DNA. Since the
+            // number of contaminant wild-type cells is
+            // `num_of_cells * (1 - purity) / purity` rounded down, the ratio
+            // between the tumour cells and all the sampled cells is `purity` up
+            // to that rounding
+            const size_t num_of_contaminants = static_cast<size_t>(num_of_cells*(1-purity)/purity);
+            const double tumour_ratio = static_cast<double>(num_of_cells)
+                                            / (num_of_cells + num_of_contaminants);
+
+            BOOST_CHECK_SMALL(tumour_ratio - purity, 0.01);
+
+            if (num_of_contaminants == 0) {
+                BOOST_CHECK_EQUAL(tumour_reads, reads.size());
+            } else {
+                // every template is a tumour one with probability `tumour_ratio`
+                // and all its PCR copies come from the same cell. Thus, the
+                // variance of the tumour reads minus `tumour_ratio` times the reads
+                // is `num_of_templates` times the second moment of the copies times
+                // `tumour_ratio * (1 - tumour_ratio)`
+                const double tumour_fraction = static_cast<double>(tumour_reads) / reads.size();
+                const double fraction_sd = std::sqrt(num_of_templates
+                                                     * (copies_variance + copies_mean * copies_mean)
+                                                     * tumour_ratio * (1 - tumour_ratio))
+                                            / (num_of_templates * copies_mean);
+
+                BOOST_CHECK_SMALL(tumour_fraction - tumour_ratio, 5 * fraction_sd);
+            }
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
