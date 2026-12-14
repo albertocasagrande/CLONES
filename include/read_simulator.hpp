@@ -2,8 +2,8 @@
  * @file read_simulator.hpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Defines classes to simulate sequencing
- * @version 1.47
- * @date 2026-12-09
+ * @version 1.48
+ * @date 2026-12-14
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -371,6 +371,19 @@ public:
     {
         return target_map;
     }
+
+    /**
+     * @brief Set the number of wild-type cells in the normal sample
+     *
+     * The normal sample has no physical counterpart in the tissue
+     * and it can contain as many wild-type cells as needed to
+     * achieve the aimed coverage. This method sets their number.
+     * It does nothing when the targets have no normal sample.
+     *
+     * @param[in] num_of_cells is the number of wild-type cells in
+     *      the normal sample
+     */
+    void set_num_of_normal_cells(const size_t& num_of_cells);
 };
 
 /**
@@ -1274,7 +1287,9 @@ private:
     std::geometric_distribution<size_t> PCR_error_dist;  //!< The probability distribution of the distance among PCR errors
 
     /**
-     * @brief A structure to maintain read simulation data
+     * @brief A structure to maintain read simulation data of a set of cells
+     *
+     * The templates of the set are placed over the set DNA only.
      */
     struct ReadTissueSimulationData
     {
@@ -1299,6 +1314,34 @@ private:
             non_covered_allelic_size{non_covered_allelic_size},
             missing_templates{missing_templates}
         {}
+    };
+
+    /**
+     * @brief A structure to maintain read simulation data of a sample
+     *
+     * The templates that do not fit in the genome fragment selected
+     * for them are placed in the fragments processed later. The tumour
+     * and the wild-type cells of a sample have distinct templates, so
+     * that the templates dropped by the tumour cells, which are
+     * processed first, are not placed in the wild-type cells. This
+     * preserves the ratio between the tumour and the wild-type reads,
+     * i.e., the sequencing purity.
+     */
+    struct ReadSampleSimulationData
+    {
+        ReadTissueSimulationData tumour;      //!< The read simulation data of the tumour cells
+        ReadTissueSimulationData wild_type;   //!< The read simulation data of the wild-type cells
+
+        /**
+         * @brief Get the allelic size to cover yet
+         *
+         * @return the allelic size to cover yet in both the tumour
+         *      and the wild-type cells
+         */
+        inline size_t non_covered_allelic_size() const
+        {
+            return tumour.non_covered_allelic_size + wild_type.non_covered_allelic_size;
+        }
     };
 
     /**
@@ -1895,7 +1938,7 @@ private:
      *
      * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
-     * @param[in,out] sample_simulation_data is the read simulation data of the sample
+     * @param[in,out] sample_simulation_data is the read simulation data of the sample tumour cells or wild-type cells, whichever contain the cell
      * @param[in,out] chr_statistics are the chromosome statistics of the tissue sample
      * @param[in] chr_data is the data about the chromosome from which the simulated read come from
      * @param[in] sample_name is the name of the sample
@@ -1997,7 +2040,7 @@ private:
      *
      * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
-     * @param[in,out] sample_simulation_data is the read simulation data of the sample
+     * @param[in,out] sample_simulation_data is the read simulation data of the sample tumour cells
      * @param[in] chr_statistics are the chromosome statistics of the tissue sample
      * @param[in] chr_data is the data about the chromosome from which the simulated read come from
      * @param[in] sample_target is the sample target
@@ -2048,7 +2091,7 @@ private:
      *
      * @tparam SEQUENCER is the sequencer model type
      * @param[in,out] sequencer is the sequencer
-     * @param[in,out] sample_simulation_data is the read simulation data of the sample
+     * @param[in,out] sample_simulation_data is the read simulation data of the sample wild-type cells
      * @param[in] chr_statistics are the chromosome statistics of the tissue sample
      * @param[in] chr_data is the data about the chromosome from which the simulated read come from
      * @param[in] sample_target is the sample target
@@ -2119,7 +2162,7 @@ private:
     template<typename SEQUENCER>
         requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     ChrSampleStatistics
-    generate_chromosome_reads(SEQUENCER& sequencer, ReadTissueSimulationData& sample_simulation_data,
+    generate_chromosome_reads(SEQUENCER& sequencer, ReadSampleSimulationData& sample_simulation_data,
                               ChrSampleStatistics chr_statistics,
                               const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
                               const SequencingTargets::SampleTarget& sample_target,
@@ -2140,13 +2183,13 @@ private:
 
         if (sample_target.sample_id != NORMAL_SAMPLE_ID) {
             const auto sample_forest = forest.get_subforest_for({sample_target.sample_name});
-            generate_chr_tumour_reads(sequencer, sample_simulation_data, chr_statistics,
+            generate_chr_tumour_reads(sequencer, sample_simulation_data.tumour, chr_statistics,
                                       chr_data, sample_target, sample_forest, germline_chr_mut,
                                       chr_target_regions, total_steps, steps, progress_bar,
                                       SAM_stream);
         }
 
-        generate_chr_wild_type_reads(sequencer, sample_simulation_data, chr_statistics,
+        generate_chr_wild_type_reads(sequencer, sample_simulation_data.wild_type, chr_statistics,
                                      chr_data, sample_target, wild_type_genomes,
                                      germline_chr_mut, chr_target_regions, total_steps, steps,
                                      progress_bar, SAM_stream);
@@ -2179,7 +2222,7 @@ private:
     template<typename SEQUENCER>
         requires std::is_base_of_v<CLONES::Sequencers::BasicSequencer, SEQUENCER>
     void generate_chromosome_reads(SEQUENCER& sequencer, SampleSetStatistics& statistics,
-                                   std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData>& simulation_data,
+                                   std::map<Mutants::Evolutions::TissueSampleId, ReadSampleSimulationData>& simulation_data,
                                    const CLONES::IO::FASTA::ChromosomeData<CLONES::IO::FASTA::Sequence>& chr_data,
                                    const SequencingTargets& seq_targets,
                                    const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
@@ -2418,6 +2461,53 @@ private:
     }
 
     /**
+     * @brief Compute the number of wild-type cells of the normal sample
+     *
+     * The normal sample has no physical counterpart in the tissue.
+     * This method computes the number of wild-type cells it must
+     * contain to host the aimed templates. Since the DNA of each cell
+     * is split into inserts that do not overlap, the cells must
+     * contain at least
+     * `num_of_templates * get_fragment_size_threshold()` relevant
+     * bases. Twice that quantity is provided to let the random
+     * placement of templates over the DNA fragments achieve the
+     * aimed number of templates.
+     *
+     * @param[in] seq_targets are the sequencing targets
+     * @param[in] target_regions are the targeted regions
+     * @param[in] chromosome_ids is the set of chromosome identifiers
+     *       whose reads will be simulated
+     * @param[in] num_of_templates is the aimed number of templates
+     * @return the number of wild-type cells that the normal sample
+     *       must contain
+     */
+    size_t get_num_of_normal_cells(const SequencingTargets& seq_targets,
+                                   const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
+                                   const std::set<ChromosomeId>& chromosome_ids,
+                                   const size_t& num_of_templates)
+    {
+        ReadTissueSimulationData cell_data;
+        size_t non_relevant_in_cell{0};
+        record_allelic_size_in_targets(cell_data, non_relevant_in_cell,
+                                       seq_targets.wild_type_genomes().at(EMBRYO_CELL_ID),
+                                       target_regions, chromosome_ids);
+
+        const size_t relevant_in_cell = cell_data.non_covered_allelic_size;
+        if (relevant_in_cell == 0) {
+            return 1;
+        }
+
+        // the number of templates expected on the relevant chromosomes
+        const double relevant_templates = static_cast<double>(num_of_templates)*relevant_in_cell
+                                            / (relevant_in_cell + non_relevant_in_cell);
+
+        const double needed_DNA = 2*relevant_templates*get_fragment_size_threshold();
+
+        return std::max(static_cast<size_t>(1),
+                        static_cast<size_t>(std::ceil(needed_DNA/relevant_in_cell)));
+    }
+
+    /**
      * @brief Compute the initial read simulation data
      *
      * This method computes the quantity of DNA to be sequenced and the
@@ -2437,7 +2527,11 @@ private:
      * regions `target_regions` should be that specified by the
      * parameter `coverage`.
      *
-     * @param[in] seq_targets are the sequencing targets
+     * When `seq_targets` contains a normal sample, this method also
+     * sets the number of its wild-type cells so that the normal sample
+     * contains enough DNA to achieve the aimed coverage.
+     *
+     * @param[in,out] seq_targets are the sequencing targets
      * @param[in] target_regions are the targeted regions
      * @param[in] chromosome_ids is the set of chromosome identifiers
      *       whose reads will be simulated
@@ -2446,14 +2540,14 @@ private:
      *       The order of the returned list matches that of
      *       `mutations_list`
      */
-    std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData>
-    get_initial_data(const SequencingTargets& seq_targets,
+    std::map<Mutants::Evolutions::TissueSampleId, ReadSampleSimulationData>
+    get_initial_data(SequencingTargets& seq_targets,
                      const std::map<ChromosomeId, std::vector<GenomicRegion>>& target_regions,
                      const std::set<ChromosomeId>& chromosome_ids,
                      const double& coverage)
     {
         // compute complete and non relevant allelic sizes
-        std::map<Mutants::Evolutions::TissueSampleId, ReadTissueSimulationData> simulation_data;
+        std::map<Mutants::Evolutions::TissueSampleId, ReadSampleSimulationData> simulation_data;
         std::map<Mutants::Evolutions::TissueSampleId, size_t> non_relevant;
 
         const auto& forest = seq_targets.forest();
@@ -2461,27 +2555,42 @@ private:
             const auto leaf = forest.get_node(leaf_id);
             const auto sample_id = leaf.get_sample().get_id();
 
-            record_allelic_size_in_targets(simulation_data[sample_id], non_relevant[sample_id],
+            record_allelic_size_in_targets(simulation_data[sample_id].tumour, non_relevant[sample_id],
                                            leaf_mutations, target_regions, chromosome_ids);
         }
 
         const auto total_target_size = get_total_target_size(target_regions);
         const auto aimed_DNA_quantity = total_target_size*coverage;
+        const size_t num_of_templates =  get_num_of_templates(static_cast<size_t>(aimed_DNA_quantity));
+
+        // the normal sample can contain as many wild-type cells as needed
+        // to achieve the aimed coverage
+        if (seq_targets.sample_targets().count(NORMAL_SAMPLE_ID)>0) {
+            seq_targets.set_num_of_normal_cells(get_num_of_normal_cells(seq_targets, target_regions,
+                                                                        chromosome_ids,
+                                                                        num_of_templates));
+        }
 
         const auto& wild_type_genomes = seq_targets.wild_type_genomes();
         for (const auto& [sample_id, sample_target]: seq_targets.sample_targets()) {
             size_t& non_relevant_in_sample = non_relevant[sample_id];
-            ReadTissueSimulationData& sample_data = simulation_data[sample_id];
+            ReadSampleSimulationData& sample_data = simulation_data[sample_id];
             for (const auto& [cell_id, num_of_cells]: sample_target.num_of_wild_types) {
-                record_allelic_size_in_targets(sample_data, non_relevant_in_sample,
+                // the DNA of each of the `num_of_cells` wild-type cells
+                ReadTissueSimulationData cell_data;
+                size_t non_relevant_in_cell{0};
+                record_allelic_size_in_targets(cell_data, non_relevant_in_cell,
                                                wild_type_genomes.at(cell_id),
                                                target_regions, chromosome_ids);
+
+                sample_data.wild_type.non_covered_allelic_size += num_of_cells*cell_data.non_covered_allelic_size;
+                non_relevant_in_sample += num_of_cells*non_relevant_in_cell;
             }
 
             if (sample_id != NORMAL_SAMPLE_ID
-                    && sample_data.non_covered_allelic_size < aimed_DNA_quantity) {
+                    && sample_data.non_covered_allelic_size() < aimed_DNA_quantity) {
 
-                const double max_coverage = static_cast<double>(sample_data.non_covered_allelic_size)
+                const double max_coverage = static_cast<double>(sample_data.non_covered_allelic_size())
                                                 / total_target_size;
 
                 std::ostringstream oss;
@@ -2494,30 +2603,45 @@ private:
         }
 
         // compute missing templates
-        const size_t num_of_templates =  get_num_of_templates(static_cast<size_t>(aimed_DNA_quantity));
         for (auto& [sample_id, sample_data] : simulation_data) {
 
             const size_t& non_relevant_in_sample = non_relevant[sample_id];
 
             // compute the probability for a template to cover a nucleotide in an allele of
             // a relevant chromosome
-            const size_t total_allelic_size = sample_data.non_covered_allelic_size + non_relevant_in_sample;
-            const double hit_probability = static_cast<double>(sample_data.non_covered_allelic_size)
+            const size_t relevant_in_sample = sample_data.non_covered_allelic_size();
+            const size_t total_allelic_size = relevant_in_sample + non_relevant_in_sample;
+            const double hit_probability = static_cast<double>(relevant_in_sample)
                                                 / total_allelic_size;
 
             // get the number of templates that cover a relevant chromosome
             std::binomial_distribution<size_t> b_dist(num_of_templates, hit_probability);
 
+            size_t missing_templates;
             if (sample_id == NORMAL_SAMPLE_ID) {
-                sample_data.missing_templates = b_dist(random_generator);
+                missing_templates = b_dist(random_generator);
             } else {
                 // sample the number of templates for the sample until it is not greater than
                 // the number of total templates in the sample
-                const auto num_of_templates_in_sample =  get_num_of_templates(sample_data.non_covered_allelic_size);
+                const auto num_of_templates_in_sample =  get_num_of_templates(relevant_in_sample);
                 do {
-                    sample_data.missing_templates = b_dist(random_generator);
-                } while (sample_data.missing_templates > num_of_templates_in_sample);
+                    missing_templates = b_dist(random_generator);
+                } while (missing_templates > num_of_templates_in_sample);
             }
+
+            // split the sample templates between the tumour and the wild-type cells
+            // according to their DNA quantities
+            size_t tumour_templates{0};
+            if (relevant_in_sample > 0) {
+                const double tumour_probability = static_cast<double>(sample_data.tumour.non_covered_allelic_size)
+                                                    / relevant_in_sample;
+                std::binomial_distribution<size_t> tumour_dist(missing_templates, tumour_probability);
+
+                tumour_templates = tumour_dist(random_generator);
+            }
+
+            sample_data.tumour.missing_templates = tumour_templates;
+            sample_data.wild_type.missing_templates = missing_templates - tumour_templates;
         }
 
         return simulation_data;
@@ -2586,7 +2710,7 @@ private:
 
         size_t total_steps = 2*relevant_chr_names.size()*seq_targets.sample_targets().size();
         for (const auto& [sample_id, sample_data]: read_simulation_data) {
-            total_steps += sample_data.non_covered_allelic_size;
+            total_steps += sample_data.non_covered_allelic_size();
         }
 
         SampleSetStatistics statistics(output_directory);

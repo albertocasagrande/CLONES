@@ -2,8 +2,8 @@
  * @file read_simulator.cpp
  * @author Alberto Casagrande (alberto.casagrande@uniud.it)
  * @brief Implements classes to simulate sequencing
- * @version 1.16
- * @date 2026-12-01
+ * @version 1.17
+ * @date 2026-12-14
  *
  * @copyright Copyright (c) 2023-2026
  *
@@ -93,6 +93,18 @@ SequencingTargets::SequencingTargets(const PhylogeneticForest& forest, const dou
     wt_genomes{std::move(wild_type_genomes)},
     target_map{std::move(sample_targets)}
 {}
+
+void SequencingTargets::set_num_of_normal_cells(const size_t& num_of_cells)
+{
+    auto found = target_map.find(NORMAL_SAMPLE_ID);
+
+    if (found != target_map.end()) {
+        auto& num_of_wild_types = found->second.num_of_wild_types;
+
+        num_of_wild_types.clear();
+        num_of_wild_types.emplace(EMBRYO_CELL_ID, num_of_cells);
+    }
+}
 
 ChrCoverage::ChrCoverage()
 {}
